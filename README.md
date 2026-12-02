@@ -81,6 +81,8 @@ pip3 install ziglang          # 提供 zig 18
 
 ## 部署
 
+内测包在 [Releases](https://github.com/TonyV2Intl/TypeStat/releases)（当前 `v0.3.0`，pre-release，未签名）。
+
 ```powershell
 # 在 Windows 上解压发布包后
 powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
