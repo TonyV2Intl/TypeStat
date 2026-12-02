@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="470" viewBox="0 0 780 470" font-family="'Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4a5568"/>
+    </marker>
+    <marker id="arR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c53030"/>
+    </marker>
+  </defs>
+
+  <rect width="780" height="470" fill="#ffffff"/>
+
+  <text x="24" y="34" font-size="17" font-weight="700" fill="#1a202c">三种加载路径的作用域实测对比</text>
+  <text x="24" y="56" font-size="11.5" fill="#718096">同一台 Win11，同一份 DLL，只改 SetWindowsHookEx 的 dwThreadId</text>
+
+  <!-- A 全局钩子 -->
+  <g>
+    <rect x="24" y="78" width="228" height="120" rx="8" fill="#fff5f5" stroke="#fc8181" stroke-width="1.4"/>
+    <text x="38" y="102" font-size="13" font-weight="700" fill="#c53030">A · 全局钩子  dwThreadId=0</text>
+    <text x="38" y="122" font-size="10.5" fill="#742a2a">一次调用，系统自动映射到</text>
+    <text x="38" y="139" font-size="10.5" fill="#742a2a">所有同桌面 GUI 进程</text>
+    <text x="38" y="164" font-size="11" font-weight="700" fill="#c53030">实测注入 14 个进程</text>
+    <text x="38" y="181" font-size="10" fill="#9b2c2c">含 ctfmon / explorer / 远控</text>
+
+    <path d="M256 138 L 300 138" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+    <!-- 进程网格 -->
+    <rect x="306" y="82" width="212" height="112" rx="6" fill="#fffafa" stroke="#feb2b2" stroke-dasharray="4 3"/>
+    <text x="316" y="98" font-size="9" fill="#c53030">被注入进程（无差别）</text>
+    <g font-size="8.6" fill="#742a2a">
+      <rect x="314" y="106" width="60" height="16" rx="3" fill="#ffe4e4"/><text x="318" y="118">Notepad</text>
+      <rect x="380" y="106" width="60" height="16" rx="3" fill="#ffe4e4"/><text x="384" y="118">chrome</text>
+      <rect x="446" y="106" width="64" height="16" rx="3" fill="#ffd0d0"/><text x="450" y="118">ctfmon</text>
+      <rect x="314" y="128" width="60" height="16" rx="3" fill="#ffd0d0"/><text x="318" y="140">explorer</text>
+      <rect x="380" y="128" width="60" height="16" rx="3" fill="#ffd0d0"/><text x="384" y="140">sihost</text>
+      <rect x="446" y="128" width="64" height="16" rx="3" fill="#ffd0d0"/><text x="450" y="140">GameViewer</text>
+      <rect x="314" y="150" width="60" height="16" rx="3" fill="#ffe4e4"/><text x="318" y="162">dllhost</text>
+      <rect x="380" y="150" width="60" height="16" rx="3" fill="#ffe4e4"/><text x="384" y="162">TabTip</text>
+      <rect x="446" y="150" width="64" height="16" rx="3" fill="#ffe4e4"/><text x="450" y="162">conhost …</text>
+    </g>
+    <text x="316" y="184" font-size="8.6" fill="#9b2c2c">卸载后 DLL 仍留在这些进程里</text>
+  </g>
+
+  <!-- B 线程级钩子 -->
+  <g>
+    <rect x="24" y="222" width="228" height="120" rx="8" fill="#f0fff4" stroke="#68d391" stroke-width="1.4"/>
+    <text x="38" y="246" font-size="13" font-weight="700" fill="#276749">B · 线程级钩子  dwThreadId=tid</text>
+    <text x="38" y="266" font-size="10.5" fill="#22543d">按 PID 枚举线程，逐个挂钩</text>
+    <text x="38" y="283" font-size="10.5" fill="#22543d">只进入目标进程</text>
+    <text x="38" y="308" font-size="11" font-weight="700" fill="#276749">threads=16  hooked=6</text>
+    <text x="38" y="325" font-size="10" fill="#2f855a">作用域收敛到单一应用</text>
+
+    <path d="M256 282 L 300 282" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+    <rect x="306" y="238" width="212" height="88" rx="6" fill="#f7fff9" stroke="#9ae6b4"/>
+    <text x="316" y="254" font-size="9" fill="#276749">仅目标进程</text>
+    <rect x="316" y="262" width="88" height="18" rx="3" fill="#c6f6d5"/>
+    <text x="322" y="275" font-size="9.5" fill="#22543d">Notepad.exe</text>
+    <rect x="410" y="262" width="96" height="18" rx="3" fill="#e6ffed" stroke="#9ae6b4" stroke-dasharray="3 2"/>
+    <text x="416" y="275" font-size="9" fill="#2f855a">其 6 个 UI 线程</text>
+    <text x="316" y="300" font-size="8.8" fill="#2f855a">未命中线程返回 err=87</text>
+    <text x="316" y="316" font-size="8.8" fill="#2f855a">（非 GUI 线程，符合预期）</text>
+  </g>
+
+  <!-- C TSF 注册 -->
+  <g>
+    <rect x="24" y="366" width="228" height="86" rx="8" fill="#f7fafc" stroke="#cbd5e0" stroke-width="1.4"/>
+    <text x="38" y="390" font-size="13" font-weight="700" fill="#4a5568">C · 正规 TSF 注册</text>
+    <text x="38" y="410" font-size="10.5" fill="#4a5568">TSF 只加载「用户当前选中的」</text>
+    <text x="38" y="427" font-size="10.5" fill="#4a5568">那一个 IME 的 DLL</text>
+    <text x="38" y="444" font-size="10" fill="#a0aec0">→ 注册即替换微软拼音</text>
+
+    <path d="M256 409 L 300 409" stroke="#a0aec0" stroke-width="1.4" marker-end="url(#ar)"/>
+
+    <rect x="306" y="386" width="212" height="60" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-dasharray="4 3"/>
+    <text x="316" y="404" font-size="9.5" fill="#718096">没有「旁观者」角色</text>
+    <text x="316" y="420" font-size="9.5" fill="#718096">ITfSource 是进程内的</text>
+    <text x="316" y="436" font-size="9.5" fill="#c53030">不满足「统计微软拼音」</text>
+  </g>
+
+  <!-- 右侧结论 -->
+  <g>
+    <rect x="536" y="82" width="222" height="368" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="552" y="106" font-size="12" font-weight="700" fill="#2d3748">选型判断</text>
+
+    <text x="552" y="132" font-size="10.5" font-weight="700" fill="#c53030">A 不可用于产品</text>
+    <text x="552" y="149" font-size="9.6" fill="#4a5568">注入 ctfmon 与远控软件，</text>
+    <text x="552" y="164" font-size="9.6" fill="#4a5568">崩溃即失控。</text>
+
+    <text x="552" y="192" font-size="10.5" font-weight="700" fill="#276749">B 可接受</text>
+    <text x="552" y="209" font-size="9.6" fill="#4a5568">作用域可控，需维护白名单</text>
+    <text x="552" y="224" font-size="9.6" fill="#4a5568">与新窗口线程补挂。</text>
+
+    <text x="552" y="252" font-size="10.5" font-weight="700" fill="#718096">C 只能自研输入法</text>
+    <text x="552" y="269" font-size="9.6" fill="#4a5568">零注入，但用户要换输入法。</text>
+
+    <line x1="552" y1="288" x2="742" y2="288" stroke="#e2e8f0"/>
+
+    <text x="552" y="310" font-size="12" font-weight="700" fill="#2d3748">共同的硬限制</text>
+    <text x="552" y="332" font-size="9.6" fill="#4a5568">UnhookWindowsHookEx 不会</text>
+    <text x="552" y="347" font-size="9.6" fill="#4a5568">释放已映射的 DLL。</text>
+    <text x="552" y="366" font-size="9.6" fill="#c53030">能做「退出即停止工作」，</text>
+    <text x="552" y="381" font-size="9.6" fill="#c53030">做不到「退出即卸载」。</text>
+
+    <text x="552" y="408" font-size="10" fill="#4a5568">SAC 强制模式下：</text>
+    <text x="552" y="424" font-size="9.6" fill="#c53030">未签名 DLL 会被拦截</text>
+    <text x="552" y="439" font-size="9.2" fill="#4a5568">签名是前置条件，非可选项</text>
+  </g>
+</svg>

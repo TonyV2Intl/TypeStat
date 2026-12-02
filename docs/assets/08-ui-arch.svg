@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 430" font-family="Segoe UI, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="a8" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+      <path d="M0,0 L7,3.2 L0,6.4 z" fill="#5b6b7c"/>
+    </marker>
+    <marker id="a8b" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+      <path d="M0,0 L7,3.2 L0,6.4 z" fill="#2563eb"/>
+    </marker>
+    <style>
+      .box{fill:#fff;stroke:#c7d2dd;stroke-width:1.4;rx:8}
+      .boxb{fill:#f5f8ff;stroke:#b9cdf5;stroke-width:1.4;rx:8}
+      .t{font-size:14px;fill:#1f2d3d;font-weight:600}
+      .s{font-size:11px;fill:#5b6b7c}
+      .b{font-size:11px;fill:#2563eb}
+      .note{font-size:10px;fill:#6b7a8a}
+    </style>
+  </defs>
+
+  <rect width="760" height="430" fill="#ffffff"/>
+
+  <!-- 第一行：宿主 → 事件文件 → 服务 → 数据库 -->
+  <rect class="box" x="18" y="26" width="170" height="86"/>
+  <text class="t" x="32" y="50">宿主进程</text>
+  <text class="s" x="32" y="72">TypeStatCore.dll</text>
+  <text class="s" x="32" y="90">只追加事件，不开库</text>
+
+  <path d="M188,69 L216,69" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a8)"/>
+
+  <rect class="box" x="218" y="26" width="150" height="86"/>
+  <text class="t" x="232" y="50">events.dat</text>
+  <text class="s" x="232" y="72">40 B/条，append</text>
+  <text class="s" x="232" y="90">只有数字与进程名</text>
+
+  <path d="M368,69 L396,69" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a8)"/>
+
+  <rect class="box" x="398" y="26" width="180" height="86"/>
+  <text class="t" x="412" y="50">TypeStatServer.exe</text>
+  <text class="s" x="412" y="72">增量入库 + 聚合</text>
+  <text class="s" x="412" y="90">127.0.0.1，随机端口</text>
+
+  <path d="M578,69 L606,69" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a8)"/>
+
+  <rect class="box" x="608" y="26" width="134" height="86"/>
+  <text class="t" x="622" y="50">stats.db</text>
+  <text class="s" x="622" y="72">SQLite / WAL</text>
+  <text class="s" x="622" y="90">保留 365 天</text>
+
+  <!-- 第二行：UI 通过 HTTP 取数 -->
+  <rect class="boxb" x="398" y="188" width="180" height="92"/>
+  <text class="t" x="412" y="212">TypeStatUI.exe</text>
+  <text class="s" x="412" y="234">原生 Win32 + GDI+</text>
+  <text class="s" x="412" y="252">只读展示，不碰数据库</text>
+  <text class="s" x="412" y="270">独立进程，关掉不影响采集</text>
+
+  <path d="M488,188 L488,118" stroke="#2563eb" stroke-width="1.6" marker-end="url(#a8b)"/>
+  <text class="b" x="498" y="146">GET /api/summary?range=…</text>
+  <text class="note" x="498" y="162">server.json 提供端口与 token</text>
+
+  <!-- 第三行：托盘拉起 -->
+  <rect class="box" x="118" y="188" width="200" height="92"/>
+  <text class="t" x="132" y="212">TypeStatLoader.exe</text>
+  <text class="s" x="132" y="234">托盘图标 / 白名单钩子</text>
+  <text class="s" x="132" y="252">拉起并托管 Server</text>
+  <text class="s" x="132" y="270">右键「查看统计」→ 拉起 UI</text>
+
+  <path d="M318,234 L396,234" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a8)"/>
+
+  <path d="M218,188 L218,118" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a8)"/>
+  <text class="note" x="226" y="150">CreateProcess</text>
+
+  <!-- 底部说明 -->
+  <text class="note" x="18" y="330">采集侧只写文件、不写库；服务端是唯一写库方，避免多个宿主各自持锁。</text>
+  <text class="note" x="18" y="350">UI 只走 HTTP（loopback），不直接打开 stats.db；因此关掉 UI 不会影响 loader / server，也不会丢数据。</text>
+  <text class="note" x="18" y="370">写操作（reset / shutdown）需要 server.json 里的 token，GET 只对本机开放、不做鉴权。</text>
+  <text class="note" x="18" y="396">统计口径：打字量 = 上屏 + 直通；粘贴单列在 bulk 字段，只作参考，不进主数字。</text>
+</svg>

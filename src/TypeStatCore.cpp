@@ -1,0 +1,530 @@
+// TypeStatCore.cpp —— 核心 DLL（产品代码 v0.1）
+//
+// 职责：被加载器用 WH_GETMESSAGE 线程钩子送进白名单进程后，在目标 UI 线程上
+//       建立 TSF 会话，通过 ITfTextEditSink 观察编辑结束事件，按
+//       GUID_PROP_COMPOSING 状态机把每次编辑归类成 上屏 / 直通 / 粘贴 / 取消，
+//       只累加"字符数"，不保存任何字符内容。
+//
+// 与 PoC 的差别：
+//   1. 多线程安全：每个 UI 线程一份 TSF 会话（TLS 槽位），不是全局单例。
+//   2. 状态按 context 保存（最多 8 个），焦点来回切换不会串状态。
+//   3. ranges=0 的空事件直接返回，绝不改动状态（Chrome 每键一个空事件）。
+//   4. 密码框：GUID_COMPARTMENT_KEYBOARD_DISABLED / EMPTYCONTEXT 命中即不计数。
+//   5. 停止信号：命名事件 Local\TypeStat.Stop，命中后在本次回调内注销 sink。
+//   6. 事件落盘为 40 字节定长记录，加载器聚合。
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <msctf.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include "common.h"
+
+// ---------- mingw 缺失的 GUID 实体（值取自 Windows SDK msctf.idl） ----------
+static const GUID kPropComposing   = {0xE12AC060,0xAF15,0x11D2,{0xAF,0xC5,0x00,0x10,0x5A,0x27,0x99,0xB5}};
+static const GUID kCompKbdDisabled = {0x71A5B253,0x1951,0x466B,{0x9F,0xBC,0x9C,0x88,0x08,0xFA,0x84,0xF2}};
+static const GUID kCompEmptyCtx    = {0xD7487DBF,0x804E,0x41C5,{0x89,0x4D,0xAD,0x96,0xFD,0x4E,0xEA,0x13}};
+
+static HMODULE          g_hmod      = nullptr;
+static DWORD            g_tls       = TLS_OUT_OF_INDEXES;
+static CRITICAL_SECTION g_lock;
+static bool             g_lockInit  = false;
+static HANDLE           g_evtFile   = INVALID_HANDLE_VALUE;
+static HANDLE           g_mtxLog    = nullptr;
+static HANDLE           g_evtStop   = nullptr;
+static char             g_app[12]   = {0};
+static bool             g_debug     = false;
+
+static volatile LONG    g_sumCommit = 0, g_sumPassthru = 0, g_sumBulk = 0;
+static volatile LONG    g_sumCancel = 0, g_sumPwd = 0, g_sumNoop = 0;
+
+struct CtxState {
+    ITfContext* ctx     = nullptr;   // 持有引用，避免地址复用导致的误判
+    bool        wasComp  = false;
+    uint64_t    lastTick = 0;
+};
+
+struct ThreadState {
+    DWORD          tid      = 0;
+    volatile LONG  state    = 0;      // 0=新建 1=初始化中 2=就绪 3=失败
+    ITfThreadMgr*  tm       = nullptr;
+    ITfDocumentMgr* dm      = nullptr;
+    ITfContext*    ctx      = nullptr;
+    DWORD          cookieEdit  = TF_INVALID_COOKIE;
+    DWORD          cookieFocus = TF_INVALID_COOKIE;
+    CtxState       ctxs[8];
+    bool           stopDone = false;
+    bool           focusLost = false;   // 组合期间焦点离开，等待 IME 就地落字
+};
+
+static ThreadState g_slots[8];
+
+// ---------- 调试日志（仅 TYPESTAT_DEBUG=1 时写；纯 ASCII，不含用户内容） ----------
+static void Dbg(const char* fmt, ...) {
+    if (!g_debug) return;
+    wchar_t dir[MAX_PATH] = {0}, path[MAX_PATH] = {0};
+    if (!TsDataDir(dir, MAX_PATH)) return;
+    swprintf_s(path, MAX_PATH, L"%s\\core.log", dir);
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char buf[512];
+    SYSTEMTIME st; GetLocalTime(&st);
+    int n = sprintf_s(buf, "%02d:%02d:%02d.%03d [%lu] ", st.wHour, st.wMinute, st.wSecond,
+                      st.wMilliseconds, (unsigned long)GetCurrentThreadId());
+    va_list ap; va_start(ap, fmt);
+    n += vsnprintf_s(buf + n, sizeof(buf) - n, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n > 0 && n < (int)sizeof(buf) - 1) { buf[n++] = '\n'; }
+    DWORD w = 0; WriteFile(h, buf, (DWORD)n, &w, nullptr);
+    CloseHandle(h);
+}
+
+// ---------- 事件落盘 ----------
+static void OpenEventFile() {
+    if (g_evtFile != INVALID_HANDLE_VALUE) return;
+    wchar_t dir[MAX_PATH] = {0}, path[MAX_PATH] = {0};
+    if (!TsDataDir(dir, MAX_PATH)) return;
+    swprintf_s(path, MAX_PATH, L"%s\\%s", dir, TS_EVENT_NAME);
+    g_evtFile = CreateFileW(path, FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_evtFile == INVALID_HANDLE_VALUE) Dbg("open event file failed err=%lu", GetLastError());
+}
+
+static void InitAppName() {
+    wchar_t path[MAX_PATH] = {0};
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    char tmp[64] = {0};
+    WideCharToMultiByte(CP_ACP, 0, base, -1, tmp, sizeof(tmp) - 1, nullptr, nullptr);
+    for (char* p = tmp; *p; ++p) *p = (char)tolower((unsigned char)*p);
+    strncpy_s(g_app, sizeof(g_app), tmp, sizeof(g_app) - 1);
+}
+
+static void Emit(uint16_t kind, uint16_t flags, uint32_t chars) {
+    switch (kind) {
+    case TK_COMMIT:   InterlockedIncrement(&g_sumCommit);   break;
+    case TK_PASSTHRU: InterlockedIncrement(&g_sumPassthru); break;
+    case TK_BULK:     InterlockedIncrement(&g_sumBulk);     break;
+    case TK_CANCEL:   InterlockedIncrement(&g_sumCancel);   break;
+    case TK_PWD_SKIP: InterlockedIncrement(&g_sumPwd);      break;
+    case TK_NOOP:     InterlockedIncrement(&g_sumNoop);     break;
+    default: break;
+    }
+
+    if (g_evtFile == INVALID_HANDLE_VALUE) OpenEventFile();
+    if (g_evtFile == INVALID_HANDLE_VALUE) return;
+
+    TsEvent e;
+    memset(&e, 0, sizeof(e));
+    e.magic = TS_MAGIC;
+    e.pid   = GetCurrentProcessId();
+    e.tid   = GetCurrentThreadId();
+    e.kind  = kind;
+    e.flags = flags;
+    e.chars = chars;
+    GetSystemTimeAsFileTime((FILETIME*)&e.ts);
+    memcpy(e.app, g_app, sizeof(e.app));
+
+    if (g_mtxLog && WaitForSingleObject(g_mtxLog, 200) == WAIT_OBJECT_0) {
+        DWORD w = 0;
+        WriteFile(g_evtFile, &e, sizeof(e), &w, nullptr);
+        ReleaseMutex(g_mtxLog);
+    }
+    Dbg("kind=%u flags=0x%X chars=%u", kind, flags, chars);
+}
+
+// ---------- 文本长度 ----------
+// 说明：TSF 没有"只问长度"的接口。GetText(pchText=nullptr,cchMax=0) 在 Win11
+// 实现上恒返回 0（实测），因此只能把字符临时读进栈缓冲、取长度、立刻清零。
+// 这些字符不参与任何判断、不落盘、不出进程，函数返回前内存已抹除。
+static ULONG RangeLen(TfEditCookie ec, ITfRange* r) {
+    if (!r) return 0;
+    WCHAR buf[768];
+    ULONG n = 0;
+    if (SUCCEEDED(r->GetText(ec, 0, buf, 767, &n))) {
+        SecureZeroMemory(buf, sizeof(buf));
+        return n;
+    }
+    // 超长（大段粘贴）：放大到 64K 字符再读一次
+    const ULONG kBig = 65535;
+    WCHAR* p = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, kBig * sizeof(WCHAR));
+    if (!p) return 0;
+    ULONG m = 0;
+    HRESULT hr = r->GetText(ec, 0, p, kBig, &m);
+    SecureZeroMemory(p, kBig * sizeof(WCHAR));
+    HeapFree(GetProcessHeap(), 0, p);
+    return SUCCEEDED(hr) ? m : 0;
+}
+
+// GUID_PROP_COMPOSING 单值：1 组合中 / 0 非组合 / -1 读不到
+static int GetComposing(ITfReadOnlyProperty* p, TfEditCookie ec, ITfRange* r) {
+    if (!p) return -1;
+    VARIANT v; VariantInit(&v);
+    int res = -1;
+    if (SUCCEEDED(p->GetValue(ec, r, &v))) {
+        if (v.vt == VT_I4)       res = (v.lVal  != 0) ? 1 : 0;
+        else if (v.vt == VT_UI4) res = (v.ulVal != 0) ? 1 : 0;
+    }
+    VariantClear(&v);
+    return res;
+}
+
+// 密码框 / 空上下文：TSF 标准做法，一次 QueryInterface + 两次 GetValue
+static BOOL IsKeyboardDisabled(ITfContext* ctx) {
+    BOOL disabled = FALSE;
+    ITfCompartmentMgr* cm = nullptr;
+    if (FAILED(ctx->QueryInterface(IID_ITfCompartmentMgr, (void**)&cm)) || !cm) return FALSE;
+
+    ITfCompartment* c = nullptr;
+    if (SUCCEEDED(cm->GetCompartment(kCompKbdDisabled, &c)) && c) {
+        VARIANT v; VariantInit(&v);
+        if (SUCCEEDED(c->GetValue(&v)) && v.vt == VT_I4) disabled = (v.lVal != 0);
+        VariantClear(&v);
+        c->Release(); c = nullptr;
+    }
+    if (SUCCEEDED(cm->GetCompartment(kCompEmptyCtx, &c)) && c) {
+        VARIANT v; VariantInit(&v);
+        if (SUCCEEDED(c->GetValue(&v)) && v.vt == VT_I4 && v.lVal != 0) disabled = TRUE;
+        VariantClear(&v);
+        c->Release();
+    }
+    cm->Release();
+    return disabled;
+}
+
+// ---------- 每线程 TSF 会话 ----------
+static uint64_t g_tick = 0;
+
+// 每个线程记住最近用过的 8 个 context（LRU），焦点来回切不会串状态
+static CtxState* CtxFind(ThreadState* ts, ITfContext* ctx) {
+    CtxState* victim = nullptr;
+    for (auto& cs : ts->ctxs) {
+        if (cs.ctx == ctx) { cs.lastTick = ++g_tick; return &cs; }
+        if (!cs.ctx) { if (!victim) victim = &cs; }
+    }
+    if (!victim) {
+        for (auto& cs : ts->ctxs)
+            if (!victim || cs.lastTick < victim->lastTick) victim = &cs;
+        if (victim->ctx) { victim->ctx->Release(); victim->ctx = nullptr; }
+    }
+    victim->ctx = ctx;
+    victim->wasComp = false;
+    victim->lastTick = ++g_tick;
+    if (ctx) ctx->AddRef();
+    return victim;
+}
+
+class CEditSink;
+
+struct SinkHolder {
+    CEditSink*  edit  = nullptr;
+    class CFocusSink* focus = nullptr;
+};
+
+static SinkHolder g_sinks[8];   // 与 g_slots 同下标
+
+class CEditSink : public ITfTextEditSink {
+    LONG         _ref = 1;
+    ThreadState* _ts;
+public:
+    explicit CEditSink(ThreadState* ts) : _ts(ts) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfTextEditSink)) {
+            *ppv = static_cast<ITfTextEditSink*>(this); AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override  { return (ULONG)InterlockedIncrement(&_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG n = InterlockedDecrement(&_ref);
+        if (n == 0) delete this;
+        return (ULONG)n;
+    }
+
+    STDMETHODIMP OnEndEdit(ITfContext* pic, TfEditCookie ec, ITfEditRecord* rec) override {
+        if (!rec || !pic) return S_OK;
+
+        // 停止信号：在本次回调内注销 sink（同一线程，安全）
+        if (g_evtStop && WaitForSingleObject(g_evtStop, 0) == WAIT_OBJECT_0) {
+            if (!_ts->stopDone) {
+                _ts->stopDone = true;
+                ITfSource* src = nullptr;
+                if (_ts->ctx && SUCCEEDED(_ts->ctx->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+                    if (_ts->cookieEdit != TF_INVALID_COOKIE) src->UnadviseSink(_ts->cookieEdit);
+                    src->Release();
+                }
+                _ts->cookieEdit = TF_INVALID_COOKIE;
+                Emit(TK_STOP, TF_STOPPED, 0);
+                Dbg("stop: sink unadvised");
+            }
+            return S_OK;
+        }
+
+        BOOL kbd = IsKeyboardDisabled(pic);
+
+        ITfProperty* pComp = nullptr;
+        pic->GetProperty(kPropComposing, &pComp);
+
+        IEnumTfRanges* en = nullptr;
+        HRESULT hr = rec->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, nullptr, 0, &en);
+
+        ULONG ranges = 0, chars = 0;
+        int   comp   = -1;
+        bool  first  = true;
+        if (SUCCEEDED(hr) && en) {
+            ITfRange* r = nullptr;
+            while (en->Next(1, &r, nullptr) == S_OK) {
+                ranges++;
+                chars += RangeLen(ec, r);
+                if (first) { comp = GetComposing(pComp, ec, r); first = false; }
+                r->Release();
+                r = nullptr;
+            }
+            en->Release();
+        }
+        if (pComp) pComp->Release();
+
+        // 空事件：不改状态、不计数（Chrome 每次按键都会来一条）
+        if (ranges == 0) {
+            Emit(TK_NOOP, (uint16_t)(TF_EMPTY | (kbd ? TF_KBD_DIS : 0)), 0);
+            return S_OK;
+        }
+
+        CtxState* cs = CtxFind(_ts, pic);
+        bool wasComp = cs ? cs->wasComp : false;
+        bool isComp  = (comp == 1);
+
+        uint16_t kind  = TK_NOOP;
+        uint32_t count = 0;
+        uint16_t extra = 0;
+        // 焦点在组合期间离开：MS 拼音会把组合内容就地落字，随后不再有 commit 事件。
+        // 实测（P7/P7b）：切回后再上屏只计新词，不含旧词，因此这里结算不会重复计。
+        if (_ts->focusLost && wasComp && chars > 0) {
+            kind  = TK_COMMIT;
+            count = chars;
+            extra = 0x0010;          // TF_FOCUS_SETTLE
+            _ts->focusLost = false;
+            isComp = false;
+        } else if (isComp) {
+            // 组合中：不计数，也不改变分类（commit 时统一结算整段字符）
+            kind = TK_NOOP;
+        } else if (wasComp) {
+            if (chars > 0) { kind = TK_COMMIT;   count = chars; }
+            else           { kind = TK_CANCEL; }
+        } else {
+            if (chars == 0)      kind = TK_NOOP;
+            else if (chars == 1) { kind = TK_PASSTHRU; count = chars; }
+            else                 { kind = TK_BULK;     count = chars; }
+        }
+
+        // 密码框：状态照常推进，但不计数（宁可少统计，不碰敏感内容）
+        if (kbd && count > 0) { count = 0; kind = TK_PWD_SKIP; }
+
+        if (cs) cs->wasComp = isComp;
+
+        if (g_debug) Dbg("edit ctx=%p ranges=%lu chars=%lu comp=%d was=%d -> kind=%u count=%u kbd=%d",
+                         (void*)pic, ranges, chars, comp, wasComp ? 1 : 0, kind, count, kbd ? 1 : 0);
+        Emit(kind, (uint16_t)((kbd ? TF_KBD_DIS : 0) | extra), count);
+        return S_OK;
+    }
+};
+
+class CFocusSink : public ITfThreadMgrEventSink {
+    LONG         _ref = 1;
+    ThreadState* _ts;
+public:
+    explicit CFocusSink(ThreadState* ts) : _ts(ts) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
+            *ppv = static_cast<ITfThreadMgrEventSink*>(this); AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override  { return (ULONG)InterlockedIncrement(&_ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG n = InterlockedDecrement(&_ref);
+        if (n == 0) delete this;
+        return (ULONG)n;
+    }
+
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnPushContext(ITfContext*) override { return S_OK; }
+    STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
+
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* dimFocus, ITfDocumentMgr*) override {
+        if (!dimFocus) { _ts->focusLost = true; return S_OK; }
+        ITfContext* ctx = nullptr;
+        if (SUCCEEDED(dimFocus->GetTop(&ctx)) && ctx) {
+            // 只要焦点落到了本线程的某个上下文，就不再是"离开"状态。
+            // 注意：同一进程内切换编辑框（ctx 变化）不算离开——那种情况 IME 会
+            // 正常走 commit/cancel，若在这里置位会把下一次组合更新误判成落字。
+            _ts->focusLost = false;
+            AttachToContext(_ts, ctx);
+            ctx->Release();
+        }
+        return S_OK;
+    }
+
+    static void AttachToContext(ThreadState* ts, ITfContext* ctx);
+};
+
+void CFocusSink::AttachToContext(ThreadState* ts, ITfContext* ctx) {
+    if (!ts || !ctx) return;
+    if (ts->ctx == ctx && ts->cookieEdit != TF_INVALID_COOKIE) return;
+
+    if (ts->ctx) {
+        ITfSource* old = nullptr;
+        if (SUCCEEDED(ts->ctx->QueryInterface(IID_ITfSource, (void**)&old)) && old) {
+            if (ts->cookieEdit != TF_INVALID_COOKIE) old->UnadviseSink(ts->cookieEdit);
+            old->Release();
+        }
+        ts->ctx->Release();
+        ts->ctx = nullptr;
+        ts->cookieEdit = TF_INVALID_COOKIE;
+    }
+
+    ITfSource* src = nullptr;
+    if (FAILED(ctx->QueryInterface(IID_ITfSource, (void**)&src)) || !src) return;
+
+    int idx = (int)(ts - g_slots);
+    if (!g_sinks[idx].edit) g_sinks[idx].edit = new CEditSink(ts);
+
+    DWORD cookie = TF_INVALID_COOKIE;
+    HRESULT hr = src->AdviseSink(IID_ITfTextEditSink,
+                                 static_cast<ITfTextEditSink*>(g_sinks[idx].edit), &cookie);
+    src->Release();
+    if (SUCCEEDED(hr)) {
+        ts->ctx = ctx; ctx->AddRef();
+        ts->cookieEdit = cookie;
+        Dbg("attach ctx=%p cookie=%lu", (void*)ctx, (unsigned long)cookie);
+    } else {
+        Dbg("AdviseSink failed hr=0x%08X", (unsigned)hr);
+    }
+}
+
+static void InitOnUIThread(ThreadState* ts) {
+    if (!ts) return;
+    ts->state = 1;
+    Dbg("init on tid=%lu", (unsigned long)GetCurrentThreadId());
+
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (hrCo == RPC_E_CHANGED_MODE) {
+        ts->state = 3;
+        Emit(TK_INIT_FAIL, TF_MTA, 0);
+        Dbg("CoInitializeEx RPC_E_CHANGED_MODE, abort");
+        return;
+    }
+
+    HRESULT hr = CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_ITfThreadMgr, (void**)&ts->tm);
+    if (FAILED(hr) || !ts->tm) {
+        ts->state = 3;
+        Emit(TK_INIT_FAIL, 0, 0);
+        Dbg("CoCreateInstance failed hr=0x%08X", (unsigned)hr);
+        return;
+    }
+
+    TfClientId cid = 0;
+    if (FAILED(ts->tm->Activate(&cid))) {
+        ts->state = 3;
+        Emit(TK_INIT_FAIL, 0, 0);
+        return;
+    }
+
+    ITfSource* tmSrc = nullptr;
+    if (SUCCEEDED(ts->tm->QueryInterface(IID_ITfSource, (void**)&tmSrc)) && tmSrc) {
+        int idx = (int)(ts - g_slots);
+        if (!g_sinks[idx].focus) g_sinks[idx].focus = new CFocusSink(ts);
+        DWORD c = TF_INVALID_COOKIE;
+        if (SUCCEEDED(tmSrc->AdviseSink(IID_ITfThreadMgrEventSink,
+                                        static_cast<ITfThreadMgrEventSink*>(g_sinks[idx].focus), &c)))
+            ts->cookieFocus = c;
+        tmSrc->Release();
+    }
+
+    ITfDocumentMgr* dm = nullptr;
+    if (SUCCEEDED(ts->tm->GetFocus(&dm)) && dm) {
+        ts->dm = dm;
+        ITfContext* ctx = nullptr;
+        if (SUCCEEDED(dm->GetTop(&ctx)) && ctx) {
+            CFocusSink::AttachToContext(ts, ctx);
+            ctx->Release();
+        }
+    }
+
+    ts->state = 2;
+    Emit(TK_INIT, 0, 0);
+    Dbg("init done clientId=%lu", (unsigned long)cid);
+}
+
+static ThreadState* GetSlot() {
+    ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
+    if (ts) return ts;
+    if (!g_lockInit) return nullptr;
+
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < 8; ++i) {
+        if (g_slots[i].tid == 0) {
+            g_slots[i].tid = GetCurrentThreadId();
+            g_slots[i].state = 0;
+            ts = &g_slots[i];
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+
+    if (ts) TlsSetValue(g_tls, ts);
+    return ts;
+}
+
+// ---------- 导出：钩子入口 ----------
+// WH_GETMESSAGE 的回调本身就在目标 UI 线程执行，所以这里直接建 TSF 会话。
+extern "C" __declspec(dllexport) LRESULT CALLBACK TypeStatHookProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION) {
+        ThreadState* ts = GetSlot();
+        if (ts && ts->state == 0) InitOnUIThread(ts);
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+// 供测试脚本探测：0=未初始化 1=初始化中 2=就绪 3=失败
+extern "C" __declspec(dllexport) LONG TypeStatThreadState() {
+    ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
+    return ts ? ts->state : -1;
+}
+
+BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
+    switch (reason) {
+    case DLL_PROCESS_ATTACH: {
+        g_hmod = h;
+        DisableThreadLibraryCalls(h);
+        InitializeCriticalSection(&g_lock);
+        g_lockInit = true;
+        g_tls = TlsAlloc();
+        InitAppName();
+        wchar_t dbg[8] = {0};
+        g_debug = GetEnvironmentVariableW(L"TYPESTAT_DEBUG", dbg, 8) > 0;
+        g_mtxLog = CreateMutexW(nullptr, FALSE, TS_LOG_MUTEX);
+        g_evtStop = CreateEventW(nullptr, TRUE, FALSE, TS_STOP_EVENT);
+        OpenEventFile();
+        break;
+    }
+    case DLL_PROCESS_DETACH:
+        if (g_evtFile != INVALID_HANDLE_VALUE) { CloseHandle(g_evtFile); g_evtFile = INVALID_HANDLE_VALUE; }
+        if (g_mtxLog) { CloseHandle(g_mtxLog); g_mtxLog = nullptr; }
+        if (g_evtStop) { CloseHandle(g_evtStop); g_evtStop = nullptr; }
+        if (g_tls != TLS_OUT_OF_INDEXES) { TlsFree(g_tls); g_tls = TLS_OUT_OF_INDEXES; }
+        if (g_lockInit) { DeleteCriticalSection(&g_lock); g_lockInit = false; }
+        break;
+    }
+    return TRUE;
+}

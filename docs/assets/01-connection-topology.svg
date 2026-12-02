@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 620" width="1040" height="620" font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4a5568"/>
+    </marker>
+    <marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a0aec0"/>
+    </marker>
+  </defs>
+
+  <rect width="1040" height="620" fill="#fbfbfd"/>
+  <text x="24" y="34" font-size="17" font-weight="600" fill="#1a202c">图 1 · 连接拓扑：SSH 主控 + 会话内 Agent + RDP 旁路</text>
+  <text x="24" y="56" font-size="12" fill="#718096">实线 = 自动化主链路　｜　虚线 = 人工/可选　｜　红色 = 唯一能触达用户桌面的通道</text>
+
+  <!-- ============ Sandbox ============ -->
+  <rect x="40" y="86" width="272" height="460" rx="10" fill="#ffffff" stroke="#cbd5e0"/>
+  <text x="58" y="112" font-size="14" font-weight="600" fill="#2d3748">Linux 沙箱（本机）</text>
+  <line x1="40" y1="124" x2="312" y2="124" stroke="#e2e8f0"/>
+
+  <rect x="58" y="140" width="236" height="50" rx="6" fill="#edf2f7"/>
+  <text x="70" y="162" font-size="12.5" fill="#2d3748">cmake / mingw-w64 交叉编译</text>
+  <text x="70" y="180" font-size="11" fill="#718096">或仅做源码管理与脚本编排</text>
+
+  <rect x="58" y="202" width="236" height="50" rx="6" fill="#edf2f7"/>
+  <text x="70" y="224" font-size="12.5" fill="#2d3748">驱动脚本 + 断言脚本</text>
+  <text x="70" y="242" font-size="11" fill="#718096">bootstrap / build / test</text>
+
+  <rect x="58" y="264" width="236" height="50" rx="6" fill="#edf2f7"/>
+  <text x="70" y="286" font-size="12.5" fill="#2d3748">OpenSSH 9.6 客户端</text>
+  <text x="70" y="304" font-size="11" fill="#718096">纯密钥认证，无 sshpass</text>
+
+  <rect x="58" y="326" width="236" height="50" rx="6" fill="#edf2f7"/>
+  <text x="70" y="348" font-size="12.5" fill="#2d3748">产物缓存 / 日志归档</text>
+  <text x="70" y="366" font-size="11" fill="#718096">scp 上下行 + SHA256 校验</text>
+
+  <rect x="58" y="392" width="236" height="72" rx="6" fill="#fff5f5" stroke="#feb2b2"/>
+  <text x="70" y="413" font-size="12" font-weight="600" fill="#c53030">已知限制（实测）</text>
+  <text x="70" y="432" font-size="11" fill="#9b2c2c">无 X server；apt 索引刷新超时</text>
+  <text x="70" y="450" font-size="11" fill="#9b2c2c">→ 不作为 RDP 驱动端</text>
+
+  <!-- ============ Windows ============ -->
+  <rect x="520" y="86" width="480" height="460" rx="10" fill="#ffffff" stroke="#cbd5e0"/>
+  <text x="538" y="112" font-size="14" font-weight="600" fill="#2d3748">Windows 11 挂机宝</text>
+  <text x="872" y="112" font-size="11" fill="#a0aec0">公网 / NAT</text>
+  <line x1="520" y1="124" x2="1000" y2="124" stroke="#e2e8f0"/>
+
+  <!-- session 0 -->
+  <rect x="540" y="138" width="440" height="112" rx="8" fill="#ebf8ff" stroke="#90cdf4"/>
+  <text x="556" y="159" font-size="12" font-weight="600" fill="#2b6cb0">Session 0（服务会话，无桌面）</text>
+  <rect x="556" y="170" width="180" height="46" rx="6" fill="#ffffff" stroke="#bee3f8"/>
+  <text x="566" y="189" font-size="12" fill="#2d3748">sshd 服务 :2222</text>
+  <text x="566" y="206" font-size="10.5" fill="#718096">默认 shell = PowerShell</text>
+  <rect x="750" y="170" width="214" height="46" rx="6" fill="#ffffff" stroke="#bee3f8"/>
+  <text x="760" y="189" font-size="12" fill="#2d3748">C:\ts\  build｜bin｜logs</text>
+  <text x="760" y="206" font-size="10.5" fill="#718096">scp 落点 / 构建产物</text>
+  <text x="750" y="234" font-size="10.5" fill="#2b6cb0">regsvr32 / cmake / sc</text>
+
+  <!-- session 1 -->
+  <rect x="540" y="300" width="440" height="226" rx="8" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="556" y="321" font-size="12" font-weight="600" fill="#276749">Session 1（用户桌面）</text>
+  <rect x="556" y="332" width="190" height="50" rx="6" fill="#ffffff" stroke="#c6f6d5"/>
+  <text x="566" y="351" font-size="12" fill="#2d3748">记事本 / Chrome</text>
+  <text x="566" y="368" font-size="10.5" fill="#718096">宿主进程 + 微软拼音 TIP</text>
+  <rect x="764" y="332" width="196" height="50" rx="6" fill="#ffffff" stroke="#c6f6d5"/>
+  <text x="774" y="351" font-size="12" fill="#2d3748">ctfmon / ChsIME.exe</text>
+  <text x="774" y="368" font-size="10.5" fill="#718096">TSM + 输入法服务</text>
+
+  <rect x="556" y="396" width="404" height="72" rx="6" fill="#fffaf0" stroke="#fbd38d"/>
+  <text x="566" y="415" font-size="12" font-weight="600" fill="#975a16">SessionAgent.exe（仅测试夹具）</text>
+  <text x="566" y="433" font-size="10.5" fill="#744210">· SendInput 真实按键（VK + 扫描码，禁用 KEYEVENTF_UNICODE）</text>
+  <text x="566" y="450" font-size="10.5" fill="#744210">· 截图 / 读回文本（仅测试）／ 结果回传命名管道</text>
+
+  <text x="556" y="492" font-size="10.5" fill="#276749">会话保持：query session → tscon &lt;ID&gt; /dest:console；断 RDP 不注销</text>
+  <text x="556" y="510" font-size="10.5" fill="#276749">重启恢复：Autologon + ONLOGON 计划任务 + 关闭睡眠</text>
+
+  <!-- ============ arrows ============ -->
+  <line x1="296" y1="182" x2="534" y2="192" stroke="#4a5568" stroke-width="1.6" marker-end="url(#a)"/>
+  <rect x="316" y="148" width="186" height="22" rx="11" fill="#edf2f7"/>
+  <text x="328" y="163" font-size="11" fill="#2d3748">SSH/TCP 2222（或隧道）</text>
+
+  <line x1="534" y1="278" x2="296" y2="278" stroke="#4a5568" stroke-width="1.6" marker-end="url(#a)"/>
+  <rect x="336" y="244" width="160" height="22" rx="11" fill="#edf2f7"/>
+  <text x="348" y="259" font-size="11" fill="#2d3748">scp 产物 / 日志</text>
+
+  <!-- pipe: sshd -> agent, routed through the gap -->
+  <path d="M600 216 L600 250 L755 250 L755 392" fill="none" stroke="#c53030" stroke-width="1.8" marker-end="url(#a)" stroke-dasharray="5 3"/>
+  <rect x="764" y="260" width="200" height="22" rx="11" fill="#fff5f5" stroke="#feb2b2"/>
+  <text x="774" y="275" font-size="10" fill="#c53030">命名管道（跨会话，同用户）</text>
+
+  <!-- rdp -->
+  <path d="M312 352 C 420 352, 440 360, 536 360" fill="none" stroke="#a0aec0" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#ad)"/>
+  <rect x="326" y="322" width="176" height="22" rx="11" fill="#f7fafc" stroke="#e2e8f0"/>
+  <text x="338" y="337" font-size="10.5" fill="#718096">RDP 3389（人工 / 看截图）</text>
+
+  <!-- footer -->
+  <rect x="40" y="562" width="960" height="32" rx="6" fill="#fff5f5" stroke="#feb2b2"/>
+  <text x="54" y="583" font-size="11.5" fill="#9b2c2c">关键：sshd 在 Session 0，SendInput 到不了用户桌面；打字必须由 Session 1 的 Agent 执行，SSH 只负责触发与取结果。</text>
+</svg>

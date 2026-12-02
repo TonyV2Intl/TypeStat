@@ -1,0 +1,42 @@
+# 构建产物
+dist/
+.build/
+build/
+*.pdb
+*.lib
+*.obj
+*.o
+*.exe
+*.dll
+*.zip
+
+# 证书与密钥（测试证书也不要进仓库）
+*.pfx
+*.p12
+*.cer
+*.key
+*.pem
+*.snk
+
+# 运行数据与日志
+*.log
+*.out
+server.json
+events.dat
+stats.db
+stats.db-shm
+stats.db-wal
+
+# 文档导出物（PDF/HTML 由 md 生成，内含截图）
+docs/*.pdf
+docs/*.html
+docs/assets/**/*.png
+
+# 本地编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 会话数据
+.codebuddy/

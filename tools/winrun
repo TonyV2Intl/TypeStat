@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+winrun —— 从 Linux 沙箱可靠地驱动 Windows 挂机宝。
+
+为什么需要它：目标机默认 shell 是 PowerShell 5.1，直接 `ssh host 'cmd && cmd'` 会因为
+&& 报错，`$var` 会被外层展开，中文会变成 GBK 乱码。本脚本统一解决：
+  * PowerShell 模式：脚本转 UTF-16LE + base64，走 -EncodedCommand（引号/换行/$ 全部安全）
+  * cmd 模式：走 cmd /c，并用 chcp 65001 统一代码页
+  * 输出统一按 UTF-8 解码，失败回退 GBK
+
+用法：
+  winrun ps  '<powershell 脚本>'          # 或从 stdin 读
+  winrun psf /path/to/script.ps1          # 上传后以 -File 执行（长脚本推荐）
+  winrun cmd '<cmd 命令>'
+  winrun sh  '<powershell 脚本>'          # 同 ps，但只回传 stdout（安静模式）
+  echo '...' | winrun ps
+
+环境变量：
+  WINBOX_HOST  覆盖 ~/.ssh/config 里的 winbox 主机别名
+"""
+from __future__ import annotations
+import base64, os, re, subprocess, sys, tempfile, pathlib
+
+HOST = os.environ.get("WINBOX_HOST", "winbox")
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+PRELUDE = (
+    "$ProgressPreference='SilentlyContinue';"
+    "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+)
+
+# Windows OpenSSH 会把嵌套 powershell 的非零退出码统一压成 1，无法区分 1 和 7。
+# 所以在脚本末尾打一个标记行，由本地解析真实退出码。
+RC_TAIL = (
+    ';$__rc=0;if($LASTEXITCODE -ne $null){$__rc=[int]$LASTEXITCODE};'
+    'if(-not $?){if($__rc -eq 0){$__rc=1}};'
+    'Write-Output ("##WINRUN_RC=" + $__rc + "##")'
+)
+RC_RE = r"##WINRUN_RC=(-?\d+)##"
+
+
+def run(remote_cmd: str, timeout: int = 300) -> tuple[int, str, str]:
+    p = subprocess.run(
+        ["ssh", *SSH_OPTS, HOST, remote_cmd],
+        capture_output=True, timeout=timeout,
+    )
+    def dec(b: bytes) -> str:
+        for enc in ("utf-8", "gbk", "latin-1"):
+            try:
+                return b.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return b.decode("utf-8", "replace")
+    return p.returncode, dec(p.stdout), dec(p.stderr)
+
+
+def ps_command(script: str, want_rc: bool = True) -> str:
+    body = PRELUDE + script + (RC_TAIL if want_rc else "")
+    enc = base64.b64encode(body.encode("utf-16-le")).decode()
+    return f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {enc}"
+
+
+def strip_rc(out: str) -> tuple[str, int | None]:
+    m = None
+    for m in re.finditer(RC_RE, out):
+        pass
+    if not m:
+        return out, None
+    rc = int(m.group(1))
+    return (out[:m.start()] + out[m.end():]).rstrip("\n") + "\n", rc
+
+
+def cmd_command(line: str) -> str:
+    # cmd 模式下把代码页切到 65001，避免中文乱码
+    return f'cmd /c "chcp 65001 >nul & {line}"'
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__)
+        return 2
+    mode = args[0]
+    src = args[1] if len(args) > 1 else sys.stdin.read()
+
+    real_rc = None
+    if mode in ("ps", "sh"):
+        rc, out, err = run(ps_command(src))
+        out, real_rc = strip_rc(out)
+    elif mode == "cmd":
+        rc, out, err = run(cmd_command(src))
+    elif mode == "psf":
+        local = pathlib.Path(src)
+        if not local.is_file():
+            print(f"[winrun] 本地文件不存在: {local}", file=sys.stderr)
+            return 2
+        name = local.name
+        subprocess.run(["scp", "-q", *SSH_OPTS, str(local), f"{HOST}:C:/Windows/Temp/{name}"],
+                       check=False, capture_output=True)
+        rc, out, err = run(
+            f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+            f"-File C:\\Windows\\Temp\\{name}", timeout=1800)
+    else:
+        print(f"[winrun] 未知模式 {mode}", file=sys.stderr)
+        return 2
+
+    if out:
+        sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    if real_rc is not None:
+        rc = real_rc
+    if err and mode not in ("sh",) and "--quiet" not in args:
+        # PowerShell 的 CLIXML 进度噪声太多，过滤掉
+        if "CLIXML" not in err:
+            sys.stderr.write(err if err.endswith("\n") else err + "\n")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

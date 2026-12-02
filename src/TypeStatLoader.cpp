@@ -1,0 +1,637 @@
+// TypeStatLoader.cpp —— 白名单加载器（产品代码 v0.1，对应决策 E1 = c-1）
+//
+// 行为：
+//   * 常驻托盘，只在前台窗口属于白名单进程时，给"该进程里拥有窗口的线程"装
+//     WH_GETMESSAGE 线程钩子（不做远程线程注入，不碰非白名单进程）。
+//   * 应用启动时窗口还没建出来 → 拿不到线程；靠前台窗口事件 + 500ms 兜底轮询
+//     延迟补挂，窗口一出现就能挂上。
+//   * 非白名单应用获得焦点时，托盘气泡提示"当前应用未启用统计，点击添加"。
+//   * 退出/停止：置位 Local\TypeStat.Stop，DLL 在下次回调里注销 sink；
+//     加载器随即 UnhookWindowsHookEx 全部钩子（DLL 模块按 E2 驻留到宿主退出）。
+//
+// 命令行：
+//   TypeStatLoader.exe                 常驻
+//   TypeStatLoader.exe --stats         输出 events.dat 聚合结果（JSON）
+//   TypeStatLoader.exe --stats --reset 输出后清空
+//   TypeStatLoader.exe --stop          通知运行中的加载器退出
+
+#define __USE_MINGW_ANSI_STDIO 1
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include "common.h"
+
+#define WM_TRAY       (WM_APP + 1)
+#define TIMER_POLL    1
+#define MAX_HOOKS     96
+#define MAX_WL        64
+
+struct HookRec { DWORD pid; DWORD tid; HHOOK hook; };
+static HookRec g_hooks[MAX_HOOKS];
+static int     g_hookCount = 0;
+
+static wchar_t g_dir[MAX_PATH];
+static wchar_t g_dll[MAX_PATH];
+static HINSTANCE g_inst;
+static HWND    g_wnd;
+static HMODULE g_hDll;
+static HANDLE  g_evtStop;
+static bool    g_enabled = true;
+static char    g_curApp[64] = {0};          // 当前前台应用（已小写）
+static char    g_lastUnknown[64] = {0};      // 最后一个未启用应用（点托盘时前台会变成 shell）
+static char    g_prompted[16][64];          // 已提示过的应用，避免刷屏
+static int     g_promptedN = 0;
+static char    g_wl[MAX_WL][64];
+static int     g_wlN = 0;
+static bool    g_verbose = false;
+static PROCESS_INFORMATION g_srv = {0};   // 聚合服务子进程（父进程退出即自退）
+
+// 挂钩失败缓存：32 位宿主/受保护进程会持续失败，避免每 300ms 重试+刷日志
+struct HookFail { DWORD pid, tid, tick; };
+static HookFail g_fails[48];
+static int      g_failN = 0;
+
+// ---------- 日志 ----------
+static void Log(const char* fmt, ...) {
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\loader.log", g_dir);
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char buf[512];
+    SYSTEMTIME st; GetLocalTime(&st);
+    int n = sprintf_s(buf, "%04d-%02d-%02d %02d:%02d:%02d.%03d ",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap; va_start(ap, fmt);
+    n += _vsnprintf_s(buf + n, sizeof(buf) - n, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n > 0 && n < (int)sizeof(buf) - 1) buf[n++] = '\n';
+    DWORD w = 0; WriteFile(h, buf, (DWORD)n, &w, nullptr);
+    CloseHandle(h);
+    if (g_verbose) { fputs(buf, stdout); }
+}
+
+static void LowerAscii(char* s) { for (; *s; ++s) *s = (char)tolower((unsigned char)*s); }
+
+// ---------- 配置 ----------
+static void WriteDefaultConfig() {
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_CONFIG_NAME);
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return;
+    const char* def =
+        "# TypeStat 配置\r\n"
+        "# 只统计下列进程；其余应用不挂钩、不注入\r\n"
+        "[whitelist]\r\n"
+        "chrome.exe\r\n"
+        "msedge.exe\r\n"
+        "notepad.exe\r\n"
+        "winword.exe\r\n";
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0; WriteFile(h, def, (DWORD)strlen(def), &w, nullptr);
+    CloseHandle(h);
+}
+
+static void LoadConfig() {
+    g_wlN = 0;
+    WriteDefaultConfig();
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_CONFIG_NAME);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char buf[8192] = {0};
+    DWORD got = 0; ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr); CloseHandle(h);
+
+    char* p = buf;
+    while (*p) {
+        char* line = p;
+        while (*p && *p != '\r' && *p != '\n') ++p;
+        if (*p) { *p++ = 0; while (*p == '\r' || *p == '\n') ++p; }
+
+        while (*line == ' ' || *line == '\t') ++line;
+        if (!*line || *line == '#' || *line == ';' || *line == '[') continue;
+        char* eq = strchr(line, '=');
+        if (eq) *eq = 0;
+        LowerAscii(line);
+        if (g_wlN < MAX_WL) { strncpy_s(g_wl[g_wlN], sizeof(g_wl[0]), line, sizeof(g_wl[0]) - 1); g_wlN++; }
+    }
+    Log("config: %d whitelist entries", g_wlN);
+}
+
+static bool IsWhitelisted(const char* exe) {
+    for (int i = 0; i < g_wlN; ++i) if (_stricmp(g_wl[i], exe) == 0) return true;
+    return false;
+}
+
+static void AddWhitelist(const char* exe) {
+    if (!exe || !*exe || IsWhitelisted(exe)) return;
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_CONFIG_NAME);
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char line[96]; int n = sprintf_s(line, "%s\r\n", exe);
+    DWORD w = 0; WriteFile(h, line, (DWORD)n, &w, nullptr); CloseHandle(h);
+    if (g_wlN < MAX_WL) { strncpy_s(g_wl[g_wlN], sizeof(g_wl[0]), exe, sizeof(g_wl[0]) - 1); g_wlN++; }
+    Log("whitelist += %s", exe);
+}
+
+// ---------- 进程信息 ----------
+static bool ExeNameOf(DWORD pid, char* out, size_t cch) {
+    out[0] = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[MAX_PATH] = {0};
+    DWORD n = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &n) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    char tmp[128] = {0};
+    WideCharToMultiByte(CP_ACP, 0, base, -1, tmp, sizeof(tmp) - 1, nullptr, nullptr);
+    LowerAscii(tmp);
+    strncpy_s(out, cch, tmp, cch - 1);
+    return true;
+}
+
+struct TidAcc { DWORD pid; DWORD tids[32]; int n; };
+
+// 只收集"拥有窗口的线程"——这是 UI 线程的可靠标志，避免把钩子装到工作线程上
+static BOOL CALLBACK CollectTidProc(HWND h, LPARAM lp) {
+    TidAcc* a = (TidAcc*)lp;
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(h, &pid);
+    if (pid != a->pid || !tid) return TRUE;
+    for (int i = 0; i < a->n; ++i) if (a->tids[i] == tid) return TRUE;
+    if (a->n < 32) a->tids[a->n++] = tid;
+    return TRUE;
+}
+
+static BOOL CALLBACK PostNullProc(HWND h, LPARAM) {
+    PostMessageW(h, WM_NULL, 0, 0);
+    return TRUE;
+}
+
+// 返回 true 表示 60 秒内已失败过，直接跳过
+static bool HookFailedRecently(DWORD pid, DWORD tid) {
+    DWORD now = GetTickCount();
+    for (int i = 0; i < g_failN; ++i) {
+        if (g_fails[i].pid == pid && g_fails[i].tid == tid) {
+            if (now - g_fails[i].tick < 60000) return true;
+            g_fails[i].tick = now;
+            return false;
+        }
+    }
+    if (g_failN < 48) g_fails[g_failN++] = { pid, tid, now };
+    return false;
+}
+
+static bool AlreadyHooked(DWORD pid, DWORD tid) {
+    for (int i = 0; i < g_hookCount; ++i)
+        if (g_hooks[i].pid == pid && g_hooks[i].tid == tid) return true;
+    return false;
+}
+
+static void HookPid(DWORD pid) {
+    if (!g_enabled || !g_hDll) return;
+
+    TidAcc acc;
+    acc.pid = pid; acc.n = 0;
+    EnumWindows(CollectTidProc, (LPARAM)&acc);
+    if (acc.n == 0) { Log("pid=%lu 暂无窗口线程，等待下次前台事件", (unsigned long)pid); return; }
+
+    int installed = 0;
+    for (int i = 0; i < acc.n; ++i) {
+        DWORD tid = acc.tids[i];
+        if (AlreadyHooked(pid, tid)) continue;
+        if (HookFailedRecently(pid, tid)) continue;
+        if (g_hookCount >= MAX_HOOKS) { Log("hook table full"); break; }
+        HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE,
+                                     (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
+                                     g_hDll, tid);
+        if (!hk) {
+            Log("hook tid=%lu FAILED err=%lu (32/64 mismatch or protected process)",
+                (unsigned long)tid, GetLastError());
+            continue;
+        }
+        g_hooks[g_hookCount++] = { pid, tid, hk };
+        installed++;
+    }
+
+    if (installed) {
+        // 线程可能正阻塞在 GetMessage：投递 WM_NULL 把钩子过程叫起来完成 TSF 初始化
+        for (int i = 0; i < acc.n; ++i) EnumThreadWindows(acc.tids[i], PostNullProc, 0);
+        Log("pid=%lu hooked %d new thread(s), total=%d", (unsigned long)pid, installed, g_hookCount);
+    }
+}
+
+static void UnhookAll() {
+    for (int i = 0; i < g_hookCount; ++i) {
+        if (g_hooks[i].hook) UnhookWindowsHookEx(g_hooks[i].hook);
+        g_hooks[i].hook = nullptr;
+    }
+    Log("unhooked %d thread(s)", g_hookCount);
+    g_hookCount = 0;
+}
+
+// ---------- 聚合服务 ----------
+static void StartServer() {
+    wchar_t exe[MAX_PATH];
+    swprintf_s(exe, MAX_PATH, L"%s\\TypeStatServer.exe", g_dir);
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
+        Log("server exe not found, stats API disabled");
+        return;
+    }
+    wchar_t cmd[MAX_PATH + 64];
+    swprintf_s(cmd, MAX_PATH + 64, L"\"%s\" --parent %lu", exe, (unsigned long)GetCurrentProcessId());
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    if (CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, g_dir, &si, &g_srv)) {
+        Log("server started pid=%lu", (unsigned long)g_srv.dwProcessId);
+    } else {
+        Log("server start failed err=%lu", GetLastError());
+    }
+}
+
+static void StopServer() {
+    // 让服务端尽快退出；若它不在，父进程句柄失效也会让它自己退
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_SERVER_STOP);
+    if (ev) { SetEvent(ev); CloseHandle(ev); }
+    if (g_srv.hProcess) {
+        WaitForSingleObject(g_srv.hProcess, 1500);
+        CloseHandle(g_srv.hProcess);
+        CloseHandle(g_srv.hThread);
+        g_srv.hProcess = nullptr;
+        g_srv.hThread = nullptr;
+    }
+}
+
+// ---------- 托盘 ----------
+static void TrayAdd() {
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"TypeStat 输入统计（未启用应用不会被挂钩）");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+static void TrayBalloon(const wchar_t* title, const wchar_t* text) {
+    NOTIFYICONDATAW nid = {0};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static bool PromptedBefore(const char* app) {
+    for (int i = 0; i < g_promptedN; ++i) if (_stricmp(g_prompted[i], app) == 0) return true;
+    return false;
+}
+
+// 系统外壳类进程：既不是用户真正打字的宿主，弹"未启用统计"只会变成噪音
+// （点一下桌面就提示一次 shellExperienceHost，体验很差）。这里只做"不提示"，
+// 不影响用户手动把它们加进白名单。
+static const char* kShellNoise[] = {
+    "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "searchhost.exe", "searchapp.exe", "textinputhost.exe", "ctfmon.exe",
+    "taskhostw.exe", "sihost.exe", "conhost.exe", "dwm.exe", "lockapp.exe",
+    "applicationframehost.exe", "backgroundtaskhost.exe", "runtimebroker.exe",
+    "shelldllhost.exe", "shellexperiencehostapp.exe",
+};
+
+static bool IsShellNoise(const char* app) {
+    for (const char* n : kShellNoise)
+        if (_stricmp(app, n) == 0) return true;
+    return false;
+}
+
+static void HandleForeground(HWND hwnd) {
+    if (!hwnd) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return;
+
+    char app[64];
+    if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
+
+    // 自己的进程不参与统计，也不弹"未启用"气泡：
+    // UI 是从托盘点出来的，前台会短暂变成 TypeStatUI.exe，不拦住就会自己提示自己。
+    if (_strnicmp(app, "typestat", 8) == 0) return;
+    if (IsShellNoise(app)) return;
+
+    if (strcmp(app, g_curApp) != 0) { strncpy_s(g_curApp, app, _TRUNCATE); }
+
+    if (IsWhitelisted(app)) {
+        HookPid(pid);
+        return;
+    }
+
+    strncpy_s(g_lastUnknown, app, _TRUNCATE);
+
+    // 非白名单：只提示一次（每次运行、每个应用）
+    if (!PromptedBefore(app) && g_promptedN < 16) {
+        strncpy_s(g_prompted[g_promptedN++], sizeof(g_prompted[0]), app, sizeof(g_prompted[0]) - 1);
+        wchar_t msg[256];
+        swprintf_s(msg, L"「%S」未启用统计，点击此提示添加到白名单", app);
+        TrayBalloon(L"TypeStat", msg);
+        Log("prompt for non-whitelisted: %s", app);
+    }
+}
+
+// ---------- 统计聚合 ----------
+struct Agg {
+    char app[16];
+    unsigned commit, passthru, bulk, cancel, pwd, noop, init, events;
+};
+
+static int ReadEvents(Agg* out, int maxOut, unsigned long long* totalRecords, unsigned long long* fileBytes) {
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_EVENT_NAME);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    *totalRecords = 0; *fileBytes = 0; 
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    LARGE_INTEGER sz; GetFileSizeEx(h, &sz); *fileBytes = (unsigned long long)sz.QuadPart;
+
+    int n = 0;
+    TsEvent e;
+    DWORD got = 0;
+    while (ReadFile(h, &e, sizeof(e), &got, nullptr) && got == sizeof(e)) {
+        if (e.magic != TS_MAGIC) continue;
+        (*totalRecords)++;
+        int idx = -1;
+        for (int i = 0; i < n; ++i) if (strncmp(out[i].app, e.app, 15) == 0) { idx = i; break; }
+        if (idx < 0) {
+            if (n >= maxOut) continue;
+            idx = n++;
+            memset(&out[idx], 0, sizeof(out[idx]));
+            strncpy_s(out[idx].app, sizeof(out[idx].app), e.app, 15);
+        }
+        Agg& a = out[idx];
+        a.events++;
+        switch (e.kind) {
+        case TK_COMMIT:   a.commit   += e.chars; break;
+        case TK_PASSTHRU: a.passthru += e.chars; break;
+        case TK_BULK:     a.bulk     += e.chars; break;
+        case TK_CANCEL:   a.cancel++;            break;
+        case TK_PWD_SKIP: a.pwd++;               break;
+        case TK_NOOP:     a.noop++;              break;
+        case TK_INIT:     a.init++;              break;
+        default: break;
+        }
+    }
+    CloseHandle(h);
+    return n;
+}
+
+static void PrintStats(bool reset) {
+    Agg aggs[32];
+    unsigned long long recs = 0, bytes = 0;
+    int n = ReadEvents(aggs, 32, &recs, &bytes);
+
+    unsigned long long tc = 0, tp = 0, tb = 0, tcan = 0, tpwd = 0, tnoop = 0, tinit = 0;
+    for (int i = 0; i < n; ++i) {
+        tc += aggs[i].commit; tp += aggs[i].passthru; tb += aggs[i].bulk;
+        tcan += aggs[i].cancel; tpwd += aggs[i].pwd; tnoop += aggs[i].noop; tinit += aggs[i].init;
+    }
+    printf("{\"records\":%llu,\"bytes\":%llu,\"totals\":{\"chars\":%llu,\"commit\":%llu,\"passthru\":%llu,"
+           "\"bulk\":%llu,\"cancel\":%llu,\"pwd_skip\":%llu,\"noop\":%llu,\"init\":%llu},\"apps\":[",
+           recs, bytes, tc + tp, tc, tp, tb, tcan, tpwd, tnoop, tinit);
+    for (int i = 0; i < n; ++i) {
+        printf("%s{\"app\":\"%s\",\"chars\":%u,\"commit\":%u,\"passthru\":%u,\"bulk\":%u,\"cancel\":%u,"
+               "\"pwd_skip\":%u,\"noop\":%u,\"init\":%u}",
+               i ? "," : "", aggs[i].app, aggs[i].commit + aggs[i].passthru,
+               aggs[i].commit, aggs[i].passthru, aggs[i].bulk,
+               aggs[i].cancel, aggs[i].pwd, aggs[i].noop, aggs[i].init);
+    }
+    printf("]}\n");
+    fflush(stdout);
+
+    if (reset) {
+        // 数据库由服务端持有：优先让服务端一起清掉，避免"文件清了、库还在"
+        wchar_t srv[MAX_PATH];
+        swprintf_s(srv, MAX_PATH, L"%s\\TypeStatServer.exe", g_dir);
+        if (GetFileAttributesW(srv) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t cmd[MAX_PATH + 32];
+            swprintf_s(cmd, MAX_PATH + 32, L"\"%s\" --reset", srv);
+            STARTUPINFOW si = {0}; si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = {0};
+            if (CreateProcessW(srv, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, g_dir, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 4000);
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            }
+        }
+        wchar_t path[MAX_PATH];
+        swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_EVENT_NAME);
+        // 必须允许共享：DLL 正持有 FILE_APPEND_DATA 句柄
+        HANDLE h = CreateFileW(path, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { SetEndOfFile(h); CloseHandle(h); }
+    }
+}
+
+// ---------- 窗口过程 ----------
+// 拉起独立的 UI 进程（S9：原生 Win32，独立进程，只走 HTTP API）。
+// 单实例由 UI 自己用互斥体保证：第二次启动会把已有窗口提到前台。
+static void LaunchUI() {
+    wchar_t exe[MAX_PATH];
+    swprintf_s(exe, MAX_PATH, L"%s\\TypeStatUI.exe", g_dir);
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
+        TrayBalloon(L"TypeStat", L"统计界面组件 TypeStatUI.exe 缺失");
+        Log("ui exe not found");
+        return;
+    }
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(exe, nullptr, nullptr, nullptr, FALSE, 0, nullptr, g_dir, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        Log("ui launch failed err=%lu", GetLastError());
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_TRAY:
+        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_BALLOONUSERCLICK) {
+            // 点击气泡/图标：把"最近一个未启用应用"加入白名单
+            char app[64] = {0};
+            strncpy_s(app, g_lastUnknown, _TRUNCATE);
+            if (*app && !IsWhitelisted(app)) {
+                AddWhitelist(app);
+                HWND fg = GetForegroundWindow();
+                DWORD pid = 0;
+                if (fg) GetWindowThreadProcessId(fg, &pid);
+                if (pid) HookPid(pid);
+                wchar_t m[160];
+                swprintf_s(m, L"已添加「%S」，立即生效", app);
+                TrayBalloon(L"TypeStat", m);
+            }
+        } else if (LOWORD(lp) == WM_RBUTTONUP) {
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, 1, L"添加当前应用到白名单");
+            AppendMenuW(m, MF_STRING, 2, L"查看统计");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, 3, L"退出");
+            POINT pt; GetCursorPos(&pt);
+            SetForegroundWindow(h);
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+            DestroyMenu(m);
+            if (cmd == 1) { SendMessageW(h, WM_TRAY, 0, MAKELPARAM(WM_LBUTTONUP, 0)); }
+            else if (cmd == 2) { LaunchUI(); }
+            else if (cmd == 3) { PostMessageW(h, WM_CLOSE, 0, 0); }
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wp == TIMER_POLL) {
+            if (g_evtStop && WaitForSingleObject(g_evtStop, 0) == WAIT_OBJECT_0) {
+                Log("stop event signaled, exiting");
+                DestroyWindow(h);
+                return 0;
+            }
+            HandleForeground(GetForegroundWindow());
+        }
+        return 0;
+
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(h, TIMER_POLL);
+        UnhookAll();
+        StopServer();
+        if (g_evtStop) SetEvent(g_evtStop);
+        NOTIFYICONDATAW nid = {0};
+        nid.cbSize = sizeof(nid); nid.hWnd = h; nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (_stricmp(argv[i], "-v") == 0 || _stricmp(argv[i], "--verbose") == 0) g_verbose = true;
+    }
+
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash) { *slash = 0; wcscpy_s(g_dir, exe); } 
+
+    // 数据目录固定用 %ProgramData%\TypeStat（DLL 与加载器必须一致）
+    wchar_t dataDir[MAX_PATH];
+    if (!TsDataDir(dataDir, MAX_PATH)) return 2;
+
+    for (int i = 1; i < argc; ++i) {
+        if (_stricmp(argv[i], "--stats") == 0) {
+            bool reset = false;
+            for (int j = 1; j < argc; ++j) if (_stricmp(argv[j], "--reset") == 0) reset = true;
+            PrintStats(reset);
+            return 0;
+        }
+        if (_stricmp(argv[i], "--stop") == 0) {
+            bool any = false;
+            HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_STOP_EVENT);
+            if (ev) { SetEvent(ev); CloseHandle(ev); any = true; }
+            HANDLE se = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_SERVER_STOP);
+            if (se) { SetEvent(se); CloseHandle(se); any = true; }
+            if (!any) { printf("{\"ok\":false,\"error\":\"not running\"}\n"); return 1; }
+            printf("{\"ok\":true}\n");
+            return 0;
+        }
+    }
+
+    SetConsoleOutputCP(CP_UTF8);
+
+    HANDLE inst = CreateMutexW(nullptr, FALSE, TS_INSTANCE);
+    if (inst && GetLastError() == ERROR_ALREADY_EXISTS) {
+        printf("{\"ok\":false,\"error\":\"already running\"}\n");
+        return 0;
+    }
+
+    // 停止事件由加载器创建并复位（上一个实例可能留下置位状态）
+    g_evtStop = CreateEventW(nullptr, TRUE, FALSE, TS_STOP_EVENT);
+    if (g_evtStop) ResetEvent(g_evtStop);
+
+    LoadConfig();
+
+    swprintf_s(g_dll, MAX_PATH, L"%s\\TypeStatCore.dll", g_dir);
+    g_hDll = LoadLibraryW(g_dll);
+    if (!g_hDll) {
+        Log("LoadLibrary(%S) failed err=%lu", g_dll, GetLastError());
+        printf("{\"ok\":false,\"error\":\"core dll load failed\"}\n");
+        return 3;
+    }
+
+    g_inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = g_inst;
+    wc.lpszClassName = L"TypeStatLoaderWnd";
+    RegisterClassExW(&wc);
+    // 必须是真实顶层窗口（不能是 HWND_MESSAGE），否则托盘气泡不显示
+    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"TypeStat", WS_POPUP,
+                            0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
+    if (!g_wnd) { Log("CreateWindow failed err=%lu", GetLastError()); return 4; }
+
+    TrayAdd();
+    SetTimer(g_wnd, TIMER_POLL, 300, nullptr);
+
+    // 前台窗口变化：EVENT_SYSTEM_FOREGROUND 是"窗口激活"级别，比轮询更及时
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                    [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+                        HandleForeground(hwnd);
+                    }, 0, 0, WINEVENT_OUTOFCONTEXT);
+
+    // 窗口创建/显示：应用刚启动时前台事件可能早于窗口创建，导致 EnumWindows 找不到线程。
+    // 直接监听白名单进程的顶层窗口创建，窗口一出现就挂，消除这个竞态。
+    SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, nullptr,
+                    [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObj, LONG idChild, DWORD, DWORD) {
+                        if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+                        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+                        DWORD pid = 0;
+                        GetWindowThreadProcessId(hwnd, &pid);
+                        if (!pid) return;
+                        char app[64];
+                        if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
+                        if (IsWhitelisted(app)) HookPid(pid);
+                    }, 0, 0, WINEVENT_OUTOFCONTEXT);
+
+    StartServer();
+    Log("loader started, dll=%S, %d whitelist entries", g_dll, g_wlN);
+    HandleForeground(GetForegroundWindow());
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_hDll) FreeLibrary(g_hDll);
+    return 0;
+}

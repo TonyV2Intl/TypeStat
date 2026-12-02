@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="545" viewBox="0 0 760 545" font-family="'Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="ar" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 z" fill="#4a5568"/>
+    </marker>
+  </defs>
+  <rect width="760" height="545" fill="#ffffff"/>
+
+  <rect x="58" y="12" width="680" height="56" rx="8" fill="#f7fafc" stroke="#cbd5e0"/>
+  <circle cx="30" cy="40" r="14" fill="#2b6cb0"/>
+  <text x="30" y="45" font-size="13" fill="#fff" text-anchor="middle">1</text>
+  <text x="76" y="36" font-size="14.5" fill="#1a202c" font-weight="600">injector.exe</text>
+  <text x="76" y="56" font-size="13.5" fill="#4a5568">CreateRemoteThread + LoadLibraryW → 把 tsfprobe.dll 送进目标进程</text>
+
+  <line x1="398" y1="68" x2="398" y2="94" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+  <rect x="58" y="98" width="680" height="56" rx="8" fill="#f7fafc" stroke="#cbd5e0"/>
+  <circle cx="30" cy="126" r="14" fill="#2b6cb0"/>
+  <text x="30" y="131" font-size="13" fill="#fff" text-anchor="middle">2</text>
+  <text x="76" y="122" font-size="14.5" fill="#1a202c" font-weight="600">DllMain（加载器线程）</text>
+  <text x="76" y="142" font-size="13.5" fill="#4a5568">不能在这里做 TSF 初始化：仍在装载锁内，且线程不对</text>
+
+  <line x1="398" y1="154" x2="398" y2="180" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+  <rect x="58" y="184" width="680" height="56" rx="8" fill="#f7fafc" stroke="#cbd5e0"/>
+  <circle cx="30" cy="212" r="14" fill="#2b6cb0"/>
+  <text x="30" y="217" font-size="13" fill="#fff" text-anchor="middle">3</text>
+  <text x="76" y="208" font-size="14.5" fill="#1a202c" font-weight="600">新线程：SetWindowsHookExW(WH_GETMESSAGE, 目标 UI 线程)</text>
+  <text x="76" y="228" font-size="13.5" fill="#4a5568">再 PostMessage(WM_NULL) 触发；钩子回调会在目标 UI 线程上执行</text>
+
+  <line x1="398" y1="240" x2="398" y2="266" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+  <rect x="58" y="270" width="680" height="72" rx="8" fill="#ebf8ff" stroke="#3182ce" stroke-width="1.5"/>
+  <circle cx="30" cy="306" r="14" fill="#3182ce"/>
+  <text x="30" y="311" font-size="13" fill="#fff" text-anchor="middle">4</text>
+  <text x="76" y="294" font-size="14.5" fill="#1a202c" font-weight="600">钩子回调（已运行在 UI 线程）— 全流程的关键</text>
+  <text x="76" y="315" font-size="13.5" fill="#2c5282">CoInitializeEx(STA) → CoCreateInstance(CLSID_TF_ThreadMgr) → Activate</text>
+  <text x="76" y="334" font-size="13.5" fill="#2c5282">ITfThreadMgr 是 per-thread 的，换线程只会拿到没有焦点的空实例</text>
+
+  <line x1="398" y1="342" x2="398" y2="368" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+  <rect x="58" y="372" width="680" height="56" rx="8" fill="#f7fafc" stroke="#cbd5e0"/>
+  <circle cx="30" cy="400" r="14" fill="#2b6cb0"/>
+  <text x="30" y="405" font-size="13" fill="#fff" text-anchor="middle">5</text>
+  <text x="76" y="396" font-size="14.5" fill="#1a202c" font-weight="600">GetFocus → GetTop → ITfContext → AdviseSink(IID_ITfTextEditSink)</text>
+  <text x="76" y="416" font-size="13.5" fill="#4a5568">挂完立刻 UnhookWindowsHookEx；另挂 ITfThreadMgrEventSink 跟踪焦点</text>
+
+  <line x1="398" y1="428" x2="398" y2="454" stroke="#4a5568" stroke-width="1.4" marker-end="url(#ar)"/>
+
+  <rect x="58" y="458" width="680" height="72" rx="8" fill="#fff5f5" stroke="#feb2b2"/>
+  <circle cx="30" cy="494" r="14" fill="#c53030"/>
+  <text x="30" y="499" font-size="13" fill="#fff" text-anchor="middle">6</text>
+  <text x="76" y="482" font-size="14.5" fill="#1a202c" font-weight="600">微软拼音上屏 → OnEndEdit(ctx, ec, pEditRecord)</text>
+  <text x="76" y="503" font-size="13.5" fill="#742a2a">GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, …) → IEnumTfRanges</text>
+  <text x="76" y="522" font-size="13.5" fill="#742a2a">只输出长度与字符类别计数，字符在栈上即被清零，永不落盘</text>
+</svg>

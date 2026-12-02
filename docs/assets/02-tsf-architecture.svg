@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 660" width="1040" height="660" font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif">
+  <defs>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4a5568"/>
+    </marker>
+    <marker id="br" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c53030"/>
+    </marker>
+  </defs>
+
+  <rect width="1040" height="660" fill="#fbfbfd"/>
+  <text x="24" y="34" font-size="17" font-weight="600" fill="#1a202c">图 2 · 推荐架构 C：TSF 进程内采集 + 独立 Server 聚合</text>
+  <text x="24" y="56" font-size="12" fill="#718096">采集在目标进程内完成并当场折算为"字符数"，跨越进程边界的只有数字</text>
+
+  <!-- process -->
+  <rect x="40" y="80" width="624" height="330" rx="10" fill="#ffffff" stroke="#cbd5e0" stroke-dasharray="7 4"/>
+  <text x="58" y="104" font-size="13" font-weight="600" fill="#2d3748">目标进程（notepad.exe / chrome.exe / …）</text>
+  <text x="58" y="121" font-size="11" fill="#a0aec0">DLL 必须极薄：任何异常都不能带崩宿主</text>
+
+  <rect x="60" y="140" width="172" height="76" rx="7" fill="#edf2f7" stroke="#cbd5e0"/>
+  <text x="72" y="164" font-size="12" font-weight="600" fill="#2d3748">应用文本存储</text>
+  <text x="72" y="182" font-size="10.5" fill="#718096">Edit / RichEdit / Blink</text>
+  <text x="72" y="198" font-size="10.5" fill="#718096">ITextStoreACP</text>
+
+  <rect x="266" y="140" width="160" height="76" rx="7" fill="#e6f6ff" stroke="#90cdf4"/>
+  <text x="278" y="164" font-size="12" font-weight="600" fill="#2b6cb0">msctf.dll（TSM）</text>
+  <text x="278" y="182" font-size="10.5" fill="#2b6cb0">文档管理器 / Context</text>
+  <text x="278" y="198" font-size="10.5" fill="#2b6cb0">编辑会话 / 属性</text>
+
+  <rect x="460" y="140" width="184" height="76" rx="7" fill="#fff5f5" stroke="#feb2b2"/>
+  <text x="472" y="164" font-size="12" font-weight="600" fill="#9b2c2c">微软拼音 TIP</text>
+  <text x="472" y="182" font-size="10.5" fill="#9b2c2c">ChsIME.exe 侧逻辑</text>
+  <text x="472" y="198" font-size="10.5" fill="#9b2c2c">组句 / 候选 / 上屏</text>
+
+  <line x1="232" y1="178" x2="262" y2="178" stroke="#4a5568" stroke-width="1.4" marker-start="url(#b)" marker-end="url(#b)"/>
+  <line x1="426" y1="178" x2="456" y2="178" stroke="#4a5568" stroke-width="1.4" marker-start="url(#b)" marker-end="url(#b)"/>
+
+  <rect x="120" y="256" width="464" height="96" rx="7" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="136" y="278" font-size="12" font-weight="600" fill="#276749">TypeStat.Tsf.dll（≤200KB）</text>
+  <text x="136" y="297" font-size="11" fill="#22543d">1. OnEndEdit(ecReadOnly) → GetTextAndPropertyUpdates 取变更 range</text>
+  <text x="136" y="315" font-size="11" fill="#22543d">2. 判密码上下文（KEYBOARD_DISABLED / EMPTYCONTEXT / ES_PASSWORD）</text>
+  <text x="136" y="333" font-size="11" fill="#22543d">3. 数字符 → SecureZeroMemory → 投递 {app_hash, len, ts, flags}</text>
+
+  <line x1="346" y1="216" x2="346" y2="252" stroke="#4a5568" stroke-width="1.4" marker-end="url(#b)"/>
+  <rect x="356" y="224" width="212" height="20" rx="10" fill="#edf2f7"/>
+  <text x="366" y="238" font-size="10" fill="#4a5568">OnEndEdit / OnSetFocus / OnChange</text>
+
+  <path d="M180 256 C 168 236, 146 220, 146 216" fill="none" stroke="#a0aec0" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#b)"/>
+  <text x="58" y="236" font-size="10" fill="#a0aec0">只读增量</text>
+
+  <!-- loader -->
+  <rect x="40" y="424" width="624" height="86" rx="8" fill="#fffaf0" stroke="#fbd38d"/>
+  <text x="58" y="446" font-size="12" font-weight="600" fill="#975a16">加载器（唯一需要拍板的取舍，决定"能不能统计微软拼音"）</text>
+  <text x="58" y="466" font-size="11" fill="#744210">L-A 自研 TIP：纯 TSF、零注入，但用户要换成我们的输入法</text>
+  <text x="58" y="484" font-size="11" fill="#744210">L-B 全局钩子仅作 DLL 加载载体，回调用完即卸 → 统计仍走 TSF（推荐，需确认解释）</text>
+  <text x="58" y="502" font-size="11" fill="#744210">L-C 服务注入：同上但更易被判为注入器，不推荐</text>
+
+  <!-- server -->
+  <rect x="712" y="120" width="288" height="112" rx="8" fill="#ffffff" stroke="#cbd5e0"/>
+  <text x="728" y="143" font-size="12.5" font-weight="600" fill="#2d3748">TypeStat.Server.exe</text>
+  <text x="728" y="162" font-size="11" fill="#4a5568">每用户单实例 · 命名管道 \\.\pipe\typestat-{SID}</text>
+  <text x="728" y="180" font-size="11" fill="#4a5568">去重 / 会话合并 / 今日边界 / 批量事务</text>
+  <text x="728" y="198" font-size="11" fill="#4a5568">崩溃自恢复 · 空闲退出 · 不阻塞宿主</text>
+  <text x="728" y="218" font-size="10.5" fill="#a0aec0">收不到文本，只收数字</text>
+
+  <path d="M584 330 L 664 330 L 664 200 L 708 200" fill="none" stroke="#c53030" stroke-width="1.8" marker-end="url(#br)"/>
+  <text x="136" y="374" font-size="10.5" fill="#c53030">↓ 跨进程只传 {len, app_hash, ts}，不含任何字符</text>
+
+  <rect x="712" y="256" width="288" height="80" rx="8" fill="#ebf8ff" stroke="#90cdf4"/>
+  <text x="728" y="279" font-size="12.5" font-weight="600" fill="#2b6cb0">SQLite（WAL）</text>
+  <text x="728" y="298" font-size="11" fill="#2b6cb0">%LOCALAPPDATA%\TypeStat\stats.db</text>
+  <text x="728" y="316" font-size="11" fill="#2b6cb0">表：app(app_hash,name) / bucket(minute,app,len)</text>
+
+  <line x1="856" y1="232" x2="856" y2="252" stroke="#4a5568" stroke-width="1.4" marker-end="url(#b)"/>
+
+  <rect x="712" y="360" width="288" height="96" rx="8" fill="#f7fafc" stroke="#cbd5e0"/>
+  <text x="728" y="383" font-size="12.5" font-weight="600" fill="#2d3748">TypeStat.Ctl.exe（CLI，我远程驱动）</text>
+  <text x="728" y="402" font-size="11" fill="#4a5568">enable / disable / status --json</text>
+  <text x="728" y="420" font-size="11" fill="#4a5568">today / top / export --since / doctor</text>
+  <text x="728" y="438" font-size="11" fill="#4a5568">purge --all（连 DB/WAL/日志一起抹）</text>
+
+  <line x1="856" y1="336" x2="856" y2="356" stroke="#4a5568" stroke-width="1.4" marker-start="url(#b)" marker-end="url(#b)"/>
+
+  <!-- privacy strip -->
+  <text x="40" y="546" font-size="12" font-weight="600" fill="#1a202c">四条隐私不变量（进代码评审 checklist）</text>
+  <rect x="40" y="558" width="232" height="76" rx="7" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="54" y="578" font-size="11.5" font-weight="600" fill="#276749">P1 文本不出进程</text>
+  <text x="54" y="596" font-size="10.5" fill="#22543d">长度算完立即清零栈缓冲</text>
+  <text x="54" y="612" font-size="10.5" fill="#22543d">IPC 结构体无字符数组</text>
+  <text x="54" y="628" font-size="10.5" fill="#22543d">日志只打 len 与 app_hash</text>
+
+  <rect x="284" y="558" width="232" height="76" rx="7" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="298" y="578" font-size="11.5" font-weight="600" fill="#276749">P2 默认关闭零足迹</text>
+  <text x="298" y="596" font-size="10.5" fill="#22543d">默认 Enabled=0</text>
+  <text x="298" y="612" font-size="10.5" fill="#22543d">不开→不加载/不启 Server</text>
+  <text x="298" y="628" font-size="10.5" fill="#22543d">→ 不创建 .db 文件</text>
+
+  <rect x="528" y="558" width="232" height="76" rx="7" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="542" y="578" font-size="11.5" font-weight="600" fill="#276749">P3 密码框三重排除</text>
+  <text x="542" y="596" font-size="10.5" fill="#22543d">KEYBOARD_DISABLED</text>
+  <text x="542" y="612" font-size="10.5" fill="#22543d">EMPTYCONTEXT</text>
+  <text x="542" y="628" font-size="10.5" fill="#22543d">ES_PASSWORD / IsPassword 兜底</text>
+
+  <rect x="772" y="558" width="228" height="76" rx="7" fill="#f0fff4" stroke="#9ae6b4"/>
+  <text x="786" y="578" font-size="11.5" font-weight="600" fill="#276749">P4 可一键抹除</text>
+  <text x="786" y="596" font-size="10.5" fill="#22543d">typestat purge --all</text>
+  <text x="786" y="612" font-size="10.5" fill="#22543d">10 秒内删净 DB/WAL/日志</text>
+  <text x="786" y="628" font-size="10.5" fill="#22543d">并复位开关</text>
+</svg>

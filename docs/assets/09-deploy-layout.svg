@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" font-family="Segoe UI, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="a9" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+      <path d="M0,0 L7,3.2 L0,6.4 z" fill="#5b6b7c"/>
+    </marker>
+    <style>
+      .box{fill:#fff;stroke:#c7d2dd;stroke-width:1.4;rx:8}
+      .boxb{fill:#f5f8ff;stroke:#b9cdf5;stroke-width:1.4;rx:8}
+      .boxg{fill:#f7fbf8;stroke:#c6e2cf;stroke-width:1.4;rx:8}
+      .t{font-size:13.5px;fill:#1f2d3d;font-weight:600}
+      .m{font-size:11.5px;fill:#3d4f61;font-family:Consolas,monospace}
+      .s{font-size:11px;fill:#5b6b7c}
+      .n{font-size:10.5px;fill:#6b7a8a}
+    </style>
+  </defs>
+
+  <rect width="760" height="400" fill="#ffffff"/>
+
+  <!-- 左：安装包 -->
+  <rect class="boxb" x="14" y="26" width="206" height="176"/>
+  <text class="t" x="28" y="50">① 安装包（解压后）</text>
+  <text class="m" x="28" y="76">install.ps1</text>
+  <text class="m" x="28" y="96">verify.ps1</text>
+  <text class="m" x="28" y="116">uninstall.ps1</text>
+  <text class="m" x="28" y="136">README.txt</text>
+  <text class="m" x="28" y="156">payload\</text>
+  <text class="s" x="28" y="176">4 个二进制 + config.ini</text>
+
+  <!-- 箭头 1 -->
+  <path d="M220,114 L262,114" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a9)"/>
+  <text class="s" x="222" y="104">安装</text>
+
+  <!-- 中：程序目录 -->
+  <rect class="box" x="264" y="26" width="222" height="186"/>
+  <text class="t" x="278" y="50">② 程序目录</text>
+  <text class="s" x="278" y="70">%LOCALAPPDATA%\</text>
+  <text class="s" x="278" y="86">Programs\TypeStat</text>
+  <text class="m" x="278" y="112">TypeStatLoader.exe</text>
+  <text class="m" x="278" y="131">TypeStatServer.exe</text>
+  <text class="m" x="278" y="150">TypeStatUI.exe</text>
+  <text class="m" x="278" y="169">TypeStatCore.dll</text>
+  <text class="m" x="278" y="188">config.ini</text>
+  <text class="n" x="278" y="206">四个二进制必须同目录</text>
+
+  <!-- 箭头 2 -->
+  <path d="M486,114 L528,114" stroke="#5b6b7c" stroke-width="1.4" marker-end="url(#a9)"/>
+  <text class="s" x="488" y="104">运行</text>
+
+  <!-- 右：数据目录 -->
+  <rect class="boxg" x="530" y="26" width="216" height="186"/>
+  <text class="t" x="544" y="50">③ 数据目录</text>
+  <text class="s" x="544" y="70">C:\ProgramData\TypeStat</text>
+  <text class="m" x="544" y="96">events.dat</text>
+  <text class="s" x="544" y="112">40 B/条，DLL 只追加</text>
+  <text class="m" x="544" y="136">stats.db</text>
+  <text class="s" x="544" y="152">SQLite / WAL，Server 独占写</text>
+  <text class="m" x="544" y="176">server.json</text>
+  <text class="s" x="544" y="192">pid / port / token / version</text>
+
+  <!-- 底部：运行时最小关系 -->
+  <rect class="box" x="14" y="234" width="732" height="140"/>
+  <text class="t" x="28" y="258">运行时的三条关系</text>
+
+  <text class="m" x="28" y="286">TypeStatLoader.exe</text>
+  <text class="s" x="28" y="302">托盘 + 白名单 + 全局钩子，从自身目录拉起另外两个</text>
+
+  <text class="m" x="28" y="330">TypeStatServer.exe</text>
+  <text class="s" x="28" y="346">单写库进程，只监听 127.0.0.1 随机端口</text>
+
+  <text class="m" x="392" y="286">TypeStatUI.exe</text>
+  <text class="s" x="392" y="302">独立进程，只走 HTTP 读，关掉不影响统计</text>
+
+  <text class="m" x="392" y="330">宿主进程（Chrome / Word / 记事本）</text>
+  <text class="s" x="392" y="346">加载 TypeStatCore.dll，只写数字，不写内容</text>
+</svg>
