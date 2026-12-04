@@ -8,6 +8,11 @@
 #   正式证书走 PFX 正常安装流程，没有这个问题。
 #
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File sign.ps1
+#
+# 用途限制：本脚本只用于**开发期验证签名机制**（能签、签了能加载、能计数）。
+#   签出来的产物仅供本机验证，绝不能用作发布包——发布包必须保持未签名，
+#   避免给用户"已签名"的错觉。deploy/package.sh 会检查 PE 证书表，
+#   带签名直接拒绝打包。
 $ErrorActionPreference = "Stop"
 
 $dir = "C:\ProgramData\TypeStat"
@@ -63,3 +68,6 @@ foreach ($f in $files) {
 }
 if ($bad -gt 0) { Write-Output "SIGN FAILED"; exit 1 }
 Write-Output "ALL SIGNED"
+Write-Output ""
+Write-Output "注意：以上二进制已用测试证书签名，只用于验证签名机制。"
+Write-Output "     不要把它们打进发布包；让发布包恢复未签名，重跑 src/build.sh 即可。"

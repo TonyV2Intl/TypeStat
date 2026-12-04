@@ -13,6 +13,35 @@ if [ "${1:-}" != "--skip-build" ]; then
   ./src/build.sh
 fi
 
+# 发布包不允许带测试签名：带 Authenticode 目录的二进制一律拒绝打包
+python3 - <<'PY'
+import struct, sys, os
+
+FILES = ["dist/TypeStatLoader.exe", "dist/TypeStatServer.exe",
+         "dist/TypeStatUI.exe", "dist/TypeStatCore.dll"]
+bad = []
+for p in FILES:
+    if not os.path.exists(p):
+        sys.exit("缺少 %s" % p)
+    d = open(p, "rb").read()
+    pe = struct.unpack_from("<I", d, 0x3C)[0]
+    magic = struct.unpack_from("<H", d, pe + 24)[0]
+    dd = pe + 24 + (96 if magic == 0x10B else 112)
+    size = struct.unpack_from("<I", d, dd + 4 * 8 + 4)[0]   # IMAGE_DIRECTORY_ENTRY_SECURITY
+    if size:
+        bad.append((p, size))
+
+if bad:
+    print("拒绝打包：以下二进制带数字签名，多半是测试证书签过的：", file=sys.stderr)
+    for p, s in bad:
+        print("  %s (证书表 %d 字节)" % (p, s), file=sys.stderr)
+    print("发布包不能使用测试证书签名。先执行 ./src/build.sh 重新构建，产物默认未签名。",
+          file=sys.stderr)
+    sys.exit(1)
+
+print("签名检查：4 个二进制均未签名，允许打包")
+PY
+
 NAME="TypeStat-$VER-win64"
 STAGE="build/pkg/$NAME"
 rm -rf "$STAGE"
