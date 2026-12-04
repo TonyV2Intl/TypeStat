@@ -13,12 +13,15 @@
 // 主题：颜色集中在 Theme 结构里，Light/Dark 两套都已定义，当前固定用 Light。
 #define __USE_MINGW_ANSI_STDIO 1
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>    // PortAlive 裸 socket（必须在 windows.h 之前）
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <objidl.h>      // PROPID（GDI+ 头文件需要，WIN32_LEAN_AND_MEAN 下不自带）
 #include <gdiplus.h>
 #include <winhttp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <math.h>
 #include <string>
 #include <vector>
@@ -85,7 +88,7 @@ static const Theme kLight = {
 static const Theme* g_theme = &kLight;
 
 // ---------- 数据 ----------
-struct AppRow { std::wstring app; long long chars = 0; long long bulk = 0; };
+struct AppRow { std::wstring app; std::wstring full; long long chars = 0; long long bulk = 0; };
 struct DayRow { std::wstring day; long long chars = 0; };
 
 struct Summary {
@@ -95,11 +98,15 @@ struct Summary {
     std::vector<DayRow> days;
 };
 
+// 时间范围（统计页顶部 Tab），与 /api/summary?range= 一一对应
+static const wchar_t* kRangeApi[4]  = {L"today", L"7d", L"30d", L"all"};
+static const wchar_t* kRangeName[4] = {L"今日", L"近 7 天", L"近 30 天", L"全部"};
+
 static struct {
     bool        serverUp = false;
     int         port = 0;
     std::string token;
-    Summary     today, yest, all, week;
+    Summary     today, yest, all, week, r30;
     wchar_t     updated[16] = L"--:--:--";
     wchar_t     err[128] = {0};
     int         retention = 365;
@@ -117,9 +124,36 @@ struct SettingsState {
     unsigned long long errTick = 0;
 };
 static SettingsState g_set;
-static int          g_view = 0;        // 0=统计 1=设置
+static int          g_view = 0;        // 0=统计 1=设置 2=应用详情
+static int          g_rangeIdx = 0;    // 统计页时间范围（kRangeApi 下标）
 static std::wstring g_edit;            // 添加白名单的输入框
 static bool         g_editFocus = false;
+
+// ---------- 应用详情页 ----------
+struct AppDetail {
+    bool       ok = false;
+    bool       loading = false;
+    std::wstring full;                 // 查询名（原始进程名，如 chrome.exe）
+    std::wstring disp;                 // 显示名（如 chrome）
+    int        rangeIdx = 0;           // 详情范围：0=7d 1=30d 2=all
+    Summary    sum;
+    std::wstring err;
+};
+static AppDetail g_detail;
+
+// 当前范围对应的 Summary（g_rangeIdx -> g_data）
+static const Summary& SumFor(int idx) {
+    switch (idx) {
+    case 1:  return g_data.week;
+    case 2:  return g_data.r30;
+    case 3:  return g_data.all;
+    default: return g_data.today;
+    }
+}
+
+// 前向声明：FetchApp 依赖下面的 FillSummary / 民用历补齐，DoAction 先用
+static bool FetchApp(int port, const std::string& token, AppDetail& d);
+static void LoadData();
 
 // ---------- 缩放 ----------
 static float g_scale = 1.0f;
@@ -333,8 +367,32 @@ static bool ParseJson(const std::string& s, JVal& out) {
 }
 
 // ---------- HTTP ----------
+// 端口探活：非阻塞 connect + 300ms select。某些环境下连"未监听"端口不是快速
+// RST 而是 SYN 被丢（实测 >2s 才失败），WinHttp 的 connect 超时不可靠。
+// 先用裸 socket 短路，把"服务已死"的代价压到 300ms 以内。
+static bool PortAlive(int port) {
+    if (port <= 0) return false;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((u_short)port);
+    connect(s, (sockaddr*)&a, sizeof(a));
+    fd_set w;
+    FD_ZERO(&w);
+    FD_SET(s, &w);
+    timeval tv = {0, 300000};
+    bool ok = select(0, nullptr, &w, nullptr, &tv) > 0;
+    closesocket(s);
+    return ok;
+}
+
 static bool HttpSend(int port, const wchar_t* method, const wchar_t* path,
                      const std::string& body, const std::string& token, std::string& out) {
+    if (!PortAlive(port)) return false;
     HINTERNET ses = WinHttpOpen(L"TypeStatUI/" TS_UI_VER_W,
                                 WINHTTP_ACCESS_TYPE_NO_PROXY,   // loopback 必须绕开系统代理
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -478,10 +536,64 @@ static bool ValidExe(const std::wstring& s) {
 
 static void SetErr(const std::wstring& e) { g_set.err = e; g_set.errTick = GetTickCount64(); }
 
+// 临时诊断日志：定位详情页"加载中"卡死问题，随下个版本移除
+static void DbgUi(const char* fmt, ...) {
+    FILE* f = nullptr;
+    wchar_t dir[MAX_PATH];
+    if (!TsDataDir(dir, MAX_PATH)) return;
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\ui_debug.log", dir);
+    if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap; va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
 static void DoAction(int id) {
-    if (id == 1) { g_view = 0; g_editFocus = false; return; }
+    if (id == 1) { g_view = 0; return; }
     if (id == 2) { g_view = 1; LoadSettings(); return; }
+    if (id == 3) { g_view = 0; return; }          // 详情页：返回统计
     if (id == 41) { g_editFocus = true; return; }
+
+    // 统计页时间范围 Tab（今日 / 7 天 / 30 天 / 全部）
+    if (id >= 5 && id <= 8) {
+        int idx = id - 5;
+        if (idx != g_rangeIdx) { g_rangeIdx = idx; LoadData(); }
+        return;
+    }
+
+    // 详情页范围 Tab（7 天 / 30 天 / 全部）
+    if (id >= 600 && id <= 602) {
+        if (g_view == 2 && g_detail.rangeIdx != id - 600) {
+            g_detail.rangeIdx = id - 600;
+            int port = 0; std::string token;
+            if (ReadServerJson(port, token)) FetchApp(port, token, g_detail);
+            else { g_detail.ok = false; g_detail.err = L"统计服务未运行"; }
+        }
+        return;
+    }
+
+    // 应用列表：点击整行进入详情
+    if (id >= 500) {
+        int i = id - 500;
+        const Summary& s = SumFor(g_rangeIdx);
+        DbgUi("DoAction row id=%d i=%d apps=%zu rangeIdx=%d", id, i, s.apps.size(), g_rangeIdx);
+        if (i >= 0 && i < (int)s.apps.size()) {
+            g_detail.disp = s.apps[i].app;
+            g_detail.full = s.apps[i].full;
+            // 今日没有"每日趋势"可看；其余范围直接跟随
+            g_detail.rangeIdx = (g_rangeIdx == 0) ? 0 : g_rangeIdx - 1;
+            g_view = 2;
+            int port = 0; std::string token;
+            if (ReadServerJson(port, token)) FetchApp(port, token, g_detail);
+            else { g_detail.ok = false; g_detail.err = L"统计服务未运行"; }
+        }
+        return;
+    }
 
     std::wstring err;
     bool ok = true;
@@ -516,6 +628,89 @@ static void DoAction(int id) {
     if (!ok && !err.empty()) SetErr(err);
 }
 
+// ---------- 民用历（与服务端同一算法；只用于把"有记录的天"补齐成连续序列） ----------
+static long long UiDaysFromCivil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153u * (m + (m > 2 ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return (long long)era * 146097LL + (long long)doe - 719468LL;
+}
+
+static void UiCivilFromDays(long long z, int& y, unsigned& m, unsigned& d) {
+    z += 719468;
+    const long long era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = (unsigned)(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    y = (int)(yoe + (unsigned)era * 400u);
+    const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const unsigned mp = (5u * doy + 2u) / 153u;
+    d = doy - (153u * mp + 2u) / 5u + 1u;
+    m = mp + (mp < 10u ? 3u : (unsigned)-9);
+    y += (m <= 2u);
+}
+
+static long long UiTodayDays() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    return UiDaysFromCivil(st.wYear, st.wMonth, st.wDay);
+}
+
+// "2026-12-04" -> 天数序号；格式不对返回 LLONG_MIN
+static long long UiDayNumOf(const std::wstring& day) {
+    if (day.size() != 10 || day[4] != L'-' || day[7] != L'-') return LLONG_MIN;
+    int y = (int)_wtoi(day.substr(0, 4).c_str());
+    unsigned m = (unsigned)_wtoi(day.substr(5, 2).c_str());
+    unsigned d = (unsigned)_wtoi(day.substr(8, 2).c_str());
+    if (m < 1 || m > 12 || d < 1 || d > 31) return LLONG_MIN;
+    return UiDaysFromCivil(y, m, d);
+}
+
+// 把 days 补齐成 [fromDays, toDays] 的连续序列（空天补 0），服务端只返回有记录的天。
+// 输入 days 按 day 升序（SQL ORDER BY 保证）；上限保护防止异常数据把图表撑爆。
+static void UiFillDays(Summary& s, long long fromDays, long long toDays) {
+    if (!s.ok) return;
+    if (toDays - fromDays + 1 > 4600) fromDays = toDays - 4599;
+    if (fromDays > toDays) return;
+
+    std::vector<DayRow> out;
+    out.reserve((size_t)(toDays - fromDays + 1));
+    size_t j = 0;
+    for (long long d = fromDays; d <= toDays; ++d) {
+        while (j < s.days.size()) {
+            long long nd = UiDayNumOf(s.days[j].day);
+            if (nd == LLONG_MIN || nd < d) { ++j; continue; }   // 范围外/坏数据，跳过
+            break;
+        }
+        DayRow r;
+        if (j < s.days.size()) {
+            long long nd = UiDayNumOf(s.days[j].day);
+            if (nd == d) { r = s.days[j]; ++j; }
+        }
+        int y; unsigned m, dd;
+        UiCivilFromDays(d, y, m, dd);
+        wchar_t key[16];
+        swprintf_s(key, L"%04d-%02d-%02d", y, m, dd);
+        r.day = key;
+        out.push_back(std::move(r));
+    }
+    s.days.swap(out);
+}
+
+// 最近 n 天（含今天）
+static void UiFillDaysBack(Summary& s, int n) {
+    long long today = UiTodayDays();
+    UiFillDays(s, today - (n - 1), today);
+}
+
+// "全部"：从第一天记录补齐到今天
+static void UiFillDaysAll(Summary& s) {
+    if (!s.ok || s.days.empty()) return;
+    long long first = UiDayNumOf(s.days.front().day);
+    if (first == LLONG_MIN) return;
+    UiFillDays(s, first, UiTodayDays());
+}
+
 static void FillSummary(const JVal& root, Summary& s) {
     s = Summary();
     const JVal* tot = root.get("totals");
@@ -539,7 +734,8 @@ static void FillSummary(const JVal& root, Summary& s) {
             const JVal* b = a.get("bulk");
             if (!n || !c) continue;
             AppRow r;
-            r.app = n->asW();
+            r.full = n->asW();               // 查询名：数据库里的原始进程名
+            r.app = r.full;                  // 显示名默认同查询名
             r.chars = c->asInt();
             r.bulk = b ? b->asInt() : 0;
             if (r.app.size() > 4 && r.app.compare(r.app.size() - 4, 4, L".exe") == 0)
@@ -573,25 +769,42 @@ static bool FetchOne(int port, const wchar_t* range, Summary& out) {
     return out.ok;
 }
 
-// 服务端只返回有记录的天；图上要固定 7 根柱子，这里补齐
+// 服务端只返回有记录的天；图上要连续序列，这里补齐空天
 static void NormalizeWeek(Summary& w) {
-    if (!w.ok) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    FILETIME ft; SystemTimeToFileTime(&st, &ft);
-    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    UiFillDaysBack(w, 7);
+}
 
-    std::vector<DayRow> fixed;
-    for (int i = 6; i >= 0; --i) {
-        ULARGE_INTEGER d; d.QuadPart = u.QuadPart - (unsigned long long)i * 864000000000ULL;
-        FILETIME f2; f2.dwLowDateTime = (DWORD)d.LowPart; f2.dwHighDateTime = (DWORD)d.HighPart;
-        SYSTEMTIME s2; FileTimeToSystemTime(&f2, &s2);
-        wchar_t key[16];
-        swprintf_s(key, L"%04d-%02d-%02d", s2.wYear, s2.wMonth, s2.wDay);
-        DayRow r; r.day = key;
-        for (const auto& e : w.days) if (e.day == key) { r.chars = e.chars; break; }
-        fixed.push_back(std::move(r));
+// ---------- 应用详情页：取数 ----------
+static bool FetchApp(int port, const std::string& token, AppDetail& d) {
+    DbgUi("FetchApp enter full=%ls rangeIdx=%d port=%d", d.full.c_str(), d.rangeIdx, port);
+    if (d.full.empty()) { DbgUi("FetchApp early-return: full empty"); return false; }
+    static const wchar_t* kR[3] = {L"7d", L"30d", L"all"};
+    // full 是数据库进程名（[a-z0-9._-]），URL 安全，无需编码
+    std::wstring path = std::wstring(L"/api/app?name=") + d.full +
+                        L"&range=" + kR[d.rangeIdx];
+    std::string body;
+    d.loading = true;
+    bool netOk = HttpGet(port, path.c_str(), body);
+    d.loading = false;
+    DbgUi("FetchApp http netOk=%d body=%zu", (int)netOk, body.size());
+    if (!netOk) { d.ok = false; d.err = L"请求失败：服务无响应"; return false; }
+    JVal v;
+    if (!ParseJson(body, v)) { d.ok = false; d.err = L"响应解析失败"; return false; }
+    FillSummary(v, d.sum);
+    if (!d.sum.ok) {
+        const JVal* e = v.get("error");
+        d.err = e ? e->asW() : L"加载失败";
+        DbgUi("FetchApp sum not ok err=%ls body=%.*s", d.err.c_str(), (int)body.size(), body.c_str());
+        return false;
     }
-    w.days.swap(fixed);
+    // 按详情范围补齐连续天序列
+    if (d.rangeIdx == 0) UiFillDaysBack(d.sum, 7);
+    else if (d.rangeIdx == 1) UiFillDaysBack(d.sum, 30);
+    else UiFillDaysAll(d.sum);
+    d.ok = true;                     // 修复：成功时置 ok，此前只有 sum.ok 被置位，界面永远停在"加载中…"
+    d.err.clear();
+    DbgUi("FetchApp OK days=%zu chars=%lld", d.sum.days.size(), d.sum.chars);
+    return true;
 }
 
 static void LoadData() {
@@ -614,23 +827,35 @@ static void LoadData() {
         if (!FetchOne(port, L"today", g_data.today) ||
             !FetchOne(port, L"yesterday", g_data.yest) ||
             !FetchOne(port, L"all", g_data.all) ||
-            !FetchOne(port, L"7d", g_data.week)) {
+            !FetchOne(port, L"7d", g_data.week) ||
+            !FetchOne(port, L"30d", g_data.r30)) {
             wcscpy_s(g_data.err, L"读取统计数据失败");
             g_data.serverUp = false;
         }
         NormalizeWeek(g_data.week);
+        UiFillDaysBack(g_data.r30, 30);
+        UiFillDaysAll(g_data.all);
     } else {
         wcscpy_s(g_data.err, L"统计服务未运行，请先启动 TypeStatLoader.exe");
         g_data.today = Summary();
         g_data.yest = Summary();
         g_data.all = Summary();
         g_data.week = Summary();
+        g_data.r30 = Summary();
     }
 
     SYSTEMTIME st; GetLocalTime(&st);
     swprintf_s(g_data.updated, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
 
-    LoadSettings();   // 顺带刷新设置状态（暂停标记要反映到状态栏）
+    // 服务死了就别再打 /api/settings——PortAlive 之外的白费一次网络等待
+    if (g_data.serverUp) {
+        LoadSettings();   // 顺带刷新设置状态（暂停标记要反映到状态栏）
+        // 详情页开着时同步刷新，保持定时器与手动 F5 一致
+        if (g_view == 2 && !g_detail.full.empty())
+            FetchApp(port, token, g_detail);
+    } else {
+        g_set.ok = false;
+    }
 }
 
 // ---------- 绘制基元（入参一律逻辑坐标） ----------
@@ -843,8 +1068,14 @@ static void DrawCard(Graphics& g, const RectF& r, const wchar_t* label,
 }
 
 static void DrawApps(Graphics& g, float x, float y, float w, float h) {
-    const Summary& s = g_data.today;
-    Txt(g, L"按应用 · 今日", RectF(x, y, 220.f, 22.f), g_fSection, g_theme->textPri);
+    const Summary& s = SumFor(g_rangeIdx);
+    wchar_t head[48];
+    swprintf_s(head, L"按应用 · %s", kRangeName[g_rangeIdx]);
+    Txt(g, head, RectF(x, y, 220.f, 22.f), g_fSection, g_theme->textPri);
+    // 可点提示：只在有数据、标题右侧放得下时出现
+    if (g_data.serverUp && !s.apps.empty())
+        Txt(g, L"点击行查看趋势", RectF(x + 200.f, y + 2.f, w - 200.f, 20.f),
+            g_fAxis, g_theme->textMuted, AL_RIGHT);
 
     float ry = y + 30.f;
     float bottom = y + h;
@@ -854,7 +1085,8 @@ static void DrawApps(Graphics& g, float x, float y, float w, float h) {
         return;
     }
     if (s.apps.empty()) {
-        Txt(g, L"今天还没有输入记录", RectF(x, ry + 8.f, w, 24.f), g_fRow, g_theme->textMuted);
+        Txt(g, g_rangeIdx == 0 ? L"今天还没有输入记录" : L"这个范围还没有输入记录",
+            RectF(x, ry + 8.f, w, 24.f), g_fRow, g_theme->textMuted);
         return;
     }
 
@@ -881,10 +1113,14 @@ static void DrawApps(Graphics& g, float x, float y, float w, float h) {
         const AppRow& a = s.apps[i];
         float yy = ry + (float)i * rowH;
 
+        // 整行可点：进入该应用的每日趋势（详情页）
+        RectF row(x, yy, w, rowH);
+        HitAdd(row, 500 + (int)i);
+
         Txt(g, a.app.c_str(), RectF(x, yy, nameW, rowH), g_fRow, g_theme->textPri);
 
         float bx = x + nameW + 10.f;
-        float bw = w - nameW - valW - 18.f;
+        float bw = w - nameW - valW - 34.f;
 
         FillRound(g, RectF(bx, yy + rowH * 0.5f - 4.f, bw, 8.f), 4.f, g_theme->track);
         float pct = (float)((double)a.chars / (double)maxV);
@@ -894,8 +1130,10 @@ static void DrawApps(Graphics& g, float x, float y, float w, float h) {
             FillRound(g, RectF(bx, yy + rowH * 0.5f - 4.f, fw, 8.f), 4.f, g_theme->accent);
         }
 
-        Txt(g, Num(a.chars).c_str(), RectF(x + w - valW, yy, valW, rowH),
+        Txt(g, Num(a.chars).c_str(), RectF(x + w - valW - 22.f, yy, valW, rowH),
             g_fRowNum, g_theme->textSec, AL_RIGHT);
+        Txt(g, L"›", RectF(x + w - 24.f, yy, 20.f, rowH), g_fRowNum,
+            g_theme->textMuted, AL_CENTER);
     }
 
     // 粘贴参考值：不占主数字，只在列表下方提一句
@@ -915,16 +1153,16 @@ static void DrawApps(Graphics& g, float x, float y, float w, float h) {
     }
 }
 
-static void DrawChart(Graphics& g, float x, float y, float w, float h) {
-    Txt(g, L"最近 7 天", RectF(x, y, 220.f, 22.f), g_fSection, g_theme->textPri);
+static void DrawTrend(Graphics& g, float x, float y, float w, float h,
+                      const Summary& s, const wchar_t* title) {
+    Txt(g, title, RectF(x, y, 260.f, 22.f), g_fSection, g_theme->textPri);
 
     const float labelH = 20.f;
     float top = y + 28.f;
     float plotH = h - 28.f - labelH;
     if (plotH < 40.f) plotH = 40.f;
 
-    const Summary& s = g_data.week;
-    if (!g_data.serverUp || s.days.empty()) {
+    if (!g_data.serverUp || !s.ok || s.days.empty()) {
         Txt(g, g_data.serverUp ? L"暂无数据" : L"—",
             RectF(x, top, w, plotH), g_fSub, g_theme->textMuted, AL_CENTER);
         return;
@@ -933,7 +1171,8 @@ static void DrawChart(Graphics& g, float x, float y, float w, float h) {
     long long maxV = 0;
     for (const auto& d : s.days) if (d.chars > maxV) maxV = d.chars;
     if (maxV <= 0) {
-        Txt(g, L"最近 7 天还没有记录", RectF(x, top, w, plotH), g_fSub, g_theme->textMuted, AL_CENTER);
+        Txt(g, L"这个范围还没有记录", RectF(x, top, w, plotH), g_fSub,
+            g_theme->textMuted, AL_CENTER);
         return;
     }
 
@@ -953,30 +1192,139 @@ static void DrawChart(Graphics& g, float x, float y, float w, float h) {
     swprintf_s(topLab, L"%lld", niceMax);
     Txt(g, topLab, RectF(x, top - 16.f, w, 14.f), g_fAxis, g_theme->textMuted, AL_RIGHT);
 
-    size_t n = s.days.size() < 7 ? s.days.size() : 7;
-    float slot = w / 7.f;
-    float bw = slot * 0.5f;
-    if (bw > 34.f) bw = 34.f;
+    const size_t n = s.days.size();
 
-    for (size_t i = 0; i < n; ++i) {
-        const DayRow& d = s.days[i];
-        float cx = x + slot * (float)i + slot * 0.5f;
-        float bh = (float)((double)d.chars / (double)niceMax) * plotH;
-        if (d.chars > 0 && bh < 3.f) bh = 3.f;
+    auto DayLabel = [](const std::wstring& day) -> std::wstring {
+        // 2026-12-02 -> 12-02
+        return (day.size() >= 10) ? day.substr(5) : day;
+    };
 
-        if (bh > 0.5f)
-            FillRound(g, RectF(cx - bw * 0.5f, top + plotH - bh, bw, bh), 3.f, g_theme->accent);
+    if (n <= 16) {
+        // ---- 柱状：点少时最直观；宽度随点数收缩，日期标签按最小间距抽稀 ----
+        float slot = w / (float)n;
+        float bw = slot * 0.55f;
+        if (bw > 34.f) bw = 34.f;
+        if (bw < 3.f) bw = 3.f;
+        int labStep = 1;
+        if (slot < 36.f) labStep = (int)ceil(36.f / slot);
+        for (size_t i = 0; i < n; ++i) {
+            const DayRow& d = s.days[i];
+            float cx = x + slot * (float)i + slot * 0.5f;
+            float bh = (float)((double)d.chars / (double)niceMax) * plotH;
+            if (d.chars > 0 && bh < 3.f) bh = 3.f;
 
-        if (d.chars > 0)
-            Txt(g, Compact(d.chars).c_str(),
-                RectF(cx - slot * 0.5f, top + plotH - bh - 16.f, slot, 14.f),
+            if (bh > 0.5f)
+                FillRound(g, RectF(cx - bw * 0.5f, top + plotH - bh, bw, bh), 2.f,
+                          g_theme->accent);
+
+            // 值标签只在柱宽放得下时出现（7 天视图必有，15 天视图按空间取舍）
+            if (slot >= 30.f && d.chars > 0)
+                Txt(g, Compact(d.chars).c_str(),
+                    RectF(cx - slot * 0.5f, top + plotH - bh - 16.f, slot, 14.f),
+                    g_fAxis, g_theme->textSec, AL_CENTER);
+
+            if ((int)i % labStep == 0 || i + 1 == n)
+                Txt(g, DayLabel(d.day).c_str(),
+                    RectF(cx - slot * 0.5f, top + plotH + 3.f, slot, labelH),
+                    g_fAxis, g_theme->textMuted, AL_CENTER);
+        }
+    } else {
+        // ---- 折线：点一多柱子就挤成细条，改画连线；最后一点描圆点标数值 ----
+        std::vector<PointF> pts;
+        pts.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            float px = (n == 1) ? x + w * 0.5f : x + w * (float)i / (float)(n - 1);
+            float py = top + plotH - (float)((double)s.days[i].chars / (double)niceMax) * plotH;
+            if (py < top) py = top;
+            pts.push_back(PointF(px, py));
+        }
+
+        Pen line(g_theme->accent, S(1.8f));
+        line.SetStartCap(LineCapRound);
+        line.SetEndCap(LineCapRound);
+        g.DrawLines(&line, pts.data(), (INT)pts.size());
+
+        {
+            const PointF& lp = pts.back();
+            SolidBrush b(g_theme->accent);
+            float rr = S(2.5f);
+            g.FillEllipse(&b, lp.X - rr, lp.Y - rr, rr * 2.f, rr * 2.f);
+            // 数值标签钳位在绘图区内，末点贴右缘时不再被裁掉
+            float lw = 88.f;
+            float lx = lp.X - lw * 0.5f;
+            if (lx < x) lx = x;
+            if (lx + lw > x + w) lx = x + w - lw;
+            Txt(g, Compact(s.days.back().chars).c_str(),
+                RectF(lx, lp.Y - S(20.f), lw, 15.f),
                 g_fAxis, g_theme->textSec, AL_CENTER);
+        }
 
-        const wchar_t* lab = d.day.c_str();
-        if (wcslen(lab) >= 10) lab += 5;   // 2026-12-02 -> 12-02
-        Txt(g, lab, RectF(cx - slot * 0.5f, top + plotH + 3.f, slot, labelH),
-            g_fAxis, g_theme->textMuted, AL_CENTER);
+        // 日期标签抽稀到最多 6 个
+        int labStep = (int)((n + 5) / 6);
+        float half = 32.f;
+        for (size_t i = 0; i < n; i += (size_t)labStep) {
+            float px = x + w * (float)i / (float)(n - 1);
+            float lx = px - half;
+            if (lx < x) lx = x;
+            if (lx + half * 2.f > x + w) lx = x + w - half * 2.f;
+            Txt(g, DayLabel(s.days[i].day).c_str(),
+                RectF(lx, top + plotH + 3.f, half * 2.f, labelH),
+                g_fAxis, g_theme->textMuted, AL_CENTER);
+        }
     }
+}
+
+// ---------- 应用详情页 ----------
+// 头部（返回按钮 / 应用名 / 副标题）由 Paint 统一画；这里只画 Tab、卡片与趋势。
+static void PaintDetail(Graphics& g, float pad, float w, float vh) {
+    const float statusH = 34.f;
+    float y = 74.f;
+
+    // 详情范围 Tab（7 天 / 30 天 / 全部）
+    static const wchar_t* nm[3] = {L"7 天", L"30 天", L"全部"};
+    const float tw = 62.f, th = 28.f, tg = 8.f;
+    for (int i = 0; i < 3; ++i) {
+        RectF tb(pad + i * (tw + tg), y, tw, th);
+        DrawBtn(g, tb, nm[i], g_detail.rangeIdx == i);
+        HitAdd(tb, 600 + i);
+    }
+    y += th + 12.f;
+
+    if (!g_detail.ok) {
+        Txt(g, !g_data.serverUp ? L"统计服务未运行"
+             : (g_detail.err.empty() ? L"加载中…" : g_detail.err.c_str()),
+            RectF(pad, y + 20.f, w, 24.f), g_fRow, g_theme->textMuted);
+        return;
+    }
+
+    const Summary& s = g_detail.sum;
+    const float cardH = 92.f, gap = 16.f;
+    const float cw = (w - gap * 2.f) / 3.f;
+
+    // 卡 1：范围内合计
+    static const wchar_t* rname[3] = {L"近 7 天", L"近 30 天", L"累计"};
+    wchar_t sub[96], lab1[56];
+    swprintf_s(sub, L"上屏 %lld · 直通 %lld", s.commit, s.passthru);
+    swprintf_s(lab1, L"%s · %s", g_detail.disp.c_str(), rname[g_detail.rangeIdx]);
+    DrawCard(g, RectF(pad, y, cw, cardH), lab1, s.chars, sub, true);
+
+    // 卡 2：日均（补齐后的连续天数）
+    long long nd = (long long)s.days.size();
+    long long avg = (nd > 0) ? (s.chars / nd) : 0;
+    wchar_t sub2[64];
+    swprintf_s(sub2, L"按 %lld 天平均", nd);
+    DrawCard(g, RectF(pad + cw + gap, y, cw, cardH), L"日均打字", avg, sub2, false);
+
+    // 卡 3：粘贴参考
+    DrawCard(g, RectF(pad + (cw + gap) * 2.f, y, cw, cardH), L"粘贴参考",
+             s.bulk, L"粘贴未计入主数字", false);
+
+    // 全宽趋势
+    float cy = y + cardH + 18.f;
+    float ch = vh - statusH - 12.f - cy;
+    if (ch > 60.f)
+        DrawTrend(g, pad, cy, w, ch, s,
+                  g_detail.rangeIdx == 2 ? L"每日打字量 · 全部历史" : L"每日打字量");
 }
 
 static void Paint(HWND h, HDC hdc) {
@@ -1006,19 +1354,33 @@ static void Paint(HWND h, HDC hdc) {
 
     g_hits.clear();
 
-    // 标题
-    Txt(g, g_view == 1 ? L"设置" : L"打字统计", RectF(pad, 16.f, 240.f, 30.f), g_fTitle,
-        g_theme->textPri);
-    Txt(g, g_data.serverUp ? L"只统计字符数量，不记录任何输入内容" : g_data.err,
-        RectF(pad, 46.f, w - 320.f, 20.f), g_fSub,
-        g_data.serverUp ? g_theme->textMuted : g_theme->off);
+    // 标题区：详情页换成「返回 + 应用名」，其余视图显示主标题
+    if (g_view == 2) {
+        RectF bk(pad, 14.f, 108.f, 30.f);
+        DrawBtn(g, bk, L"‹ 返回", false);
+        HitAdd(bk, 3);
 
-    // 右上角导航
+        static const wchar_t* dnm[3] = {L"近 7 天", L"近 30 天", L"全部"};
+        wchar_t dt[96];
+        swprintf_s(dt, L"%s · %s", g_detail.disp.c_str(),
+                   dnm[g_detail.rangeIdx >= 0 && g_detail.rangeIdx < 3 ? g_detail.rangeIdx : 0]);
+        Txt(g, dt, RectF(pad + 122.f, 12.f, w - 340.f, 34.f), g_fTitle, g_theme->textPri);
+        Txt(g, L"只统计字符数量，不记录任何输入内容", RectF(pad, 46.f, w - 320.f, 20.f),
+            g_fSub, g_theme->textMuted);
+    } else {
+        Txt(g, g_view == 1 ? L"设置" : L"打字统计", RectF(pad, 16.f, 240.f, 30.f), g_fTitle,
+            g_theme->textPri);
+        Txt(g, g_data.serverUp ? L"只统计字符数量，不记录任何输入内容" : g_data.err,
+            RectF(pad, 46.f, w - 320.f, 20.f), g_fSub,
+            g_data.serverUp ? g_theme->textMuted : g_theme->off);
+    }
+
+    // 右上角导航（详情页里「统计」保持高亮：它是统计页的下钻视图）
     {
         const float nw = 62.f, nh = 28.f, ng = 8.f;
         float nx = pad + w - (nw * 2.f + ng);
         RectF b1(nx, 16.f, nw, nh), b2(nx + nw + ng, 16.f, nw, nh);
-        DrawBtn(g, b1, L"统计", g_view == 0);
+        DrawBtn(g, b1, L"统计", g_view == 0 || g_view == 2);
         DrawBtn(g, b2, L"设置", g_view == 1);
         HitAdd(b1, 1);
         HitAdd(b2, 2);
@@ -1031,20 +1393,56 @@ static void Paint(HWND h, HDC hdc) {
 
     if (g_view == 1) {
         PaintSettings(g, pad, 78.f, w, vh);
+    } else if (g_view == 2) {
+        PaintDetail(g, pad, w, vh);
     } else {
-    // 三张卡片
-    const float cardY = 82.f, cardH = 104.f, gap = 16.f;
+    // 范围 Tab：今日 / 7 天 / 30 天 / 全部（切换联动卡片、应用列表与趋势图）
+    {
+        const float tw = 62.f, th = 28.f, tg = 8.f;
+        const float ty = 74.f;
+        for (int i = 0; i < 4; ++i) {
+            RectF tb(pad + i * (tw + tg), ty, tw, th);
+            DrawBtn(g, tb, kRangeName[i], g_rangeIdx == i);
+            HitAdd(tb, 5 + i);
+        }
+    }
+
+    // 三张卡片，按当前范围联动
+    const float cardY = 112.f, cardH = 104.f, gap = 16.f;
     const float cw = (w - gap * 2.f) / 3.f;
     wchar_t sub[96];
 
-    swprintf_s(sub, L"上屏 %lld · 直通 %lld", g_data.today.commit, g_data.today.passthru);
-    DrawCard(g, RectF(pad, cardY, cw, cardH), L"今日打字", g_data.today.chars, sub, true);
-    swprintf_s(sub, L"上屏 %lld · 直通 %lld", g_data.yest.commit, g_data.yest.passthru);
-    DrawCard(g, RectF(pad + cw + gap, cardY, cw, cardH), L"昨日", g_data.yest.chars, sub, false);
-    DrawCard(g, RectF(pad + (cw + gap) * 2.f, cardY, cw, cardH), L"累计", g_data.all.chars,
-             L"自开始统计以来", false);
+    if (g_rangeIdx == 0) {
+        swprintf_s(sub, L"上屏 %lld · 直通 %lld", g_data.today.commit, g_data.today.passthru);
+        DrawCard(g, RectF(pad, cardY, cw, cardH), L"今日打字", g_data.today.chars, sub, true);
+        swprintf_s(sub, L"上屏 %lld · 直通 %lld", g_data.yest.commit, g_data.yest.passthru);
+        DrawCard(g, RectF(pad + cw + gap, cardY, cw, cardH), L"昨日", g_data.yest.chars, sub, false);
+        DrawCard(g, RectF(pad + (cw + gap) * 2.f, cardY, cw, cardH), L"累计", g_data.all.chars,
+                 L"自开始统计以来", false);
+    } else {
+        const Summary& s = SumFor(g_rangeIdx);
+        wchar_t lab1[24];
+        swprintf_s(lab1, L"%s打字", kRangeName[g_rangeIdx]);
+        swprintf_s(sub, L"上屏 %lld · 直通 %lld", s.commit, s.passthru);
+        DrawCard(g, RectF(pad, cardY, cw, cardH), lab1, s.chars, sub, true);
 
-    // 双栏：左「按应用」，右「7 天」
+        long long nd = (g_rangeIdx == 1) ? 7 : (g_rangeIdx == 2 ? 30 : (long long)s.days.size());
+        long long avg = (nd > 0) ? (s.chars / nd) : 0;
+        wchar_t sub2[64];
+        swprintf_s(sub2, L"按 %lld 天平均", nd);
+        DrawCard(g, RectF(pad + cw + gap, cardY, cw, cardH), L"日均打字", avg, sub2, false);
+
+        if (g_rangeIdx == 3) {
+            // 主卡已经是"累计"，第三张改放粘贴参考，避免同一数字占两张卡
+            DrawCard(g, RectF(pad + (cw + gap) * 2.f, cardY, cw, cardH), L"粘贴参考",
+                     g_data.all.bulk, L"粘贴未计入主数字", false);
+        } else {
+            DrawCard(g, RectF(pad + (cw + gap) * 2.f, cardY, cw, cardH), L"累计", g_data.all.chars,
+                     L"自开始统计以来", false);
+        }
+    }
+
+    // 双栏：左「按应用」，右「趋势」（都跟随当前范围）
     const float colY = cardY + cardH + 22.f;
     const float colH = vh - statusH - pad - colY;
     const float gapX = 24.f;
@@ -1056,7 +1454,13 @@ static void Paint(HWND h, HDC hdc) {
               g_theme->divider);
 
     DrawApps(g, pad, colY, leftW, colH);
-    DrawChart(g, pad + leftW + gapX, colY, rightW, colH);
+
+    const Summary& trendSum = (g_rangeIdx <= 1) ? g_data.week
+                            : (g_rangeIdx == 2 ? g_data.r30 : g_data.all);
+    const wchar_t* trendTitle = (g_rangeIdx == 0) ? L"最近 7 天"
+                              : (g_rangeIdx == 1 ? L"近 7 天"
+                                                 : (g_rangeIdx == 2 ? L"近 30 天" : L"全部历史"));
+    DrawTrend(g, pad + leftW + gapX, colY, rightW, colH, trendSum, trendTitle);
     }
 
     // 状态栏
@@ -1120,7 +1524,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         g_hwnd = h;
         ApplyDpi(h);
-        SetTimer(h, 1, 10000, nullptr);   // 10 秒自动刷新
+        // 首次 1.2s 拉数据（开窗不阻塞），之后回到 10s 自动刷新
+        SetTimer(h, 1, 1200, nullptr);
         return 0;
 
     case WM_DPICHANGED: {
@@ -1154,7 +1559,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_TIMER:
-        if (wp == 1) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
+        if (wp == 1) {
+            LoadData();
+            InvalidateRect(h, nullptr, FALSE);
+            SetTimer(h, 1, 10000, nullptr);   // 首次之后回到常规节奏
+        }
         return 0;
 
     case WM_LBUTTONDOWN: {
@@ -1177,6 +1586,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
         } else if (wp == VK_ESCAPE && g_editFocus) {
             g_editFocus = false;
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_ESCAPE && g_view == 2) {
+            DoAction(3);                       // 详情页：Esc 返回统计
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
@@ -1208,6 +1620,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);   // PortAlive 用裸 socket
+
     // 单实例：已有窗口就提到前台。互斥体随进程退出释放。
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\TypeStat.UI");
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1282,16 +1697,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
                              nullptr, nullptr, inst, nullptr);
     if (!h) { GdiplusShutdown(gdip); return 1; }
 
-    LoadData();
+    ShowWindow(h, show);
+    UpdateWindow(h);
+
     {   // 测试钩子：TYPESTAT_UI_VIEW=settings 直接打开设置页
         wchar_t v[32] = {0};
         if (GetEnvironmentVariableW(L"TYPESTAT_UI_VIEW", v, 32) > 0 && _wcsicmp(v, L"settings") == 0) {
             g_view = 1;
             LoadSettings();
+            InvalidateRect(h, nullptr, FALSE);
         }
     }
-    ShowWindow(h, show);
-    UpdateWindow(h);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1302,5 +1718,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     DeleteFonts();
     GdiplusShutdown(gdip);
     if (mtx) CloseHandle(mtx);
+    WSACleanup();
     return 0;
 }

@@ -155,6 +155,8 @@ static bool DbInitSchema() {
         "  PRIMARY KEY(hour_utc, app, kind)"
         ") WITHOUT ROWID;"
         "CREATE INDEX IF NOT EXISTS idx_buckets_day ON buckets(day);"
+        // 按应用详情（/api/app）走 (app, day)，避免在"全部"范围上全表扫描
+        "CREATE INDEX IF NOT EXISTS idx_buckets_app_day ON buckets(app, day);"
         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);";
     char* err = nullptr;
     if (sqlite3_exec(g_db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
@@ -423,6 +425,63 @@ static std::string QueryJson(const RangeSpec& rs) {
     return s;
 }
 
+// ---------- 按应用详情（/api/app） ----------
+// 事件入库时进程名已小写化且只含 [a-z0-9._-]，这里按同一集合校验，杜绝拼 SQL 之外的意外字符。
+static bool ValidAppName(const std::string& s) {
+    if (s.empty() || s.size() > 40) return false;
+    for (unsigned char c : s) {
+        bool okc = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '.' || c == '_' || c == '-';
+        if (!okc) return false;
+    }
+    return true;
+}
+
+// 返回单个应用在指定范围内的合计与按天明细。days 只含"有记录的天"，补齐空天交给 UI。
+static std::string QueryAppJson(const std::string& app, const RangeSpec& rs) {
+    std::string s;
+    char from[16], to[16];
+    DayStr(rs.from, from);
+    DayStr(rs.to, to);
+
+    Appendf(s, "{\"ok\":true,\"app\":\"%s\",\"range\":\"%s\",\"from\":\"%s\",\"to\":\"%s\",",
+            app.c_str(), rs.label, from, to);
+
+    std::string sql = std::string("SELECT ") + kAggCols +
+                      " FROM buckets WHERE app=?1 AND day>=?2 AND day<=?3";
+    sqlite3_stmt* st = nullptr;
+    Appendf(s, "\"totals\":{");
+    if (sqlite3_prepare_v2(g_db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, app.c_str(), (int)app.size(), SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, from, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, to, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) AppendAggFields(s, st, 0);
+        sqlite3_finalize(st);
+    }
+    Appendf(s, "},");
+
+    Appendf(s, "\"days\":[");
+    sql = std::string("SELECT day,") + kAggCols +
+          " FROM buckets WHERE app=?1 AND day>=?2 AND day<=?3 GROUP BY day ORDER BY day ASC";
+    if (sqlite3_prepare_v2(g_db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, app.c_str(), (int)app.size(), SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, from, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, to, -1, SQLITE_STATIC);
+        bool first = true;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* day = sqlite3_column_text(st, 0);
+            if (!first) Appendf(s, ",");
+            first = false;
+            Appendf(s, "{\"day\":\"%s\",", day ? (const char*)day : "");
+            AppendAggFields(s, st, 1);
+            Appendf(s, "}");
+        }
+        sqlite3_finalize(st);
+    }
+    Appendf(s, "]}");
+    return s;
+}
+
 // ---------- HTTP ----------
 static const char* Reason(int code) {
     switch (code) {
@@ -474,18 +533,44 @@ static std::string HeaderValue(const std::string& req, const char* name) {
     return req.substr(p, e - p);
 }
 
-static bool ParseQuery(const std::string& target, std::string& path, std::string& range) {
+static bool UrlDecode(const std::string& in, std::string& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%') {
+            if (i + 2 >= in.size() ||
+                !isxdigit((unsigned char)in[i + 1]) || !isxdigit((unsigned char)in[i + 2]))
+                return false;
+            char hex[3] = {in[i + 1], in[i + 2], 0};
+            out += (char)strtol(hex, nullptr, 16);
+            i += 2;
+        } else if (in[i] == '+') {
+            out += ' ';
+        } else {
+            out += in[i];
+        }
+    }
+    return true;
+}
+
+static bool ParseQuery(const std::string& target, std::string& path,
+                       std::string& range, std::string& name) {
     size_t q = target.find('?');
     path = (q == std::string::npos) ? target : target.substr(0, q);
     range = "today";
+    name.clear();
     if (q == std::string::npos) return true;
     std::string qs = target.substr(q + 1);
     size_t p = 0;
-    while (p < qs.size()) {
+    while (p <= qs.size()) {
         size_t amp = qs.find('&', p);
         std::string kv = qs.substr(p, amp == std::string::npos ? std::string::npos : amp - p);
         size_t eq = kv.find('=');
-        if (eq != std::string::npos && kv.substr(0, eq) == "range") range = kv.substr(eq + 1);
+        if (eq != std::string::npos) {
+            std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "range") range = v;
+            else if (k == "name") UrlDecode(v, name);
+        }
         if (amp == std::string::npos) break;
         p = amp + 1;
     }
@@ -757,8 +842,8 @@ static void HandleClient(SOCKET c) {
         return;
     }
 
-    std::string path, range;
-    ParseQuery(target, path, range);
+    std::string path, range, appName;
+    ParseQuery(target, path, range, appName);
 
     std::string body;
     {
@@ -790,6 +875,21 @@ static void HandleClient(SOCKET c) {
             return;
         }
         Respond(c, 200, QueryJson(rs));
+        return;
+    }
+
+    if (path == "/api/app") {
+        if (!isGet) { Respond(c, 405, "{\"ok\":false,\"error\":\"method\"}"); return; }
+        if (!ValidAppName(appName)) {
+            Respond(c, 400, "{\"ok\":false,\"error\":\"invalid name\"}");
+            return;
+        }
+        RangeSpec rs;
+        if (!ResolveRange(range.c_str(), rs)) {
+            Respond(c, 400, "{\"ok\":false,\"error\":\"unknown range\"}");
+            return;
+        }
+        Respond(c, 200, QueryAppJson(appName, rs));
         return;
     }
 
@@ -931,7 +1031,8 @@ static void HandleClient(SOCKET c) {
             "<!doctype html><meta charset=\"utf-8\"><title>TypeStat</title>"
             "<body style=\"font:14px/1.6 system-ui;padding:2em\">"
             "<h1>TypeStat server " TS_SERVER_VER "</h1>"
-            "<p>统计 API 已就绪：<code>/api/summary?range=today|yesterday|7d|30d|all</code></p>"
+            "<p>统计 API 已就绪：<code>/api/summary?range=today|yesterday|7d|30d|all</code>"
+            "<code>/api/app?name=x.exe&amp;range=7d|30d|all</code></p>"
             "<p>界面将在下一阶段接入。</p></body>",
             "text/html; charset=utf-8");
         return;
