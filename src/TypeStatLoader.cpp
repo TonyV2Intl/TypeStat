@@ -39,6 +39,9 @@ static HINSTANCE g_inst;
 static HWND    g_wnd;
 static HMODULE g_hDll;
 static HANDLE  g_evtStop;
+static HANDLE  g_evtReload = nullptr;
+static HANDLE  g_sharedMap = nullptr;
+static TsShared* g_shared = nullptr;
 static bool    g_enabled = true;
 static char    g_curApp[64] = {0};          // 当前前台应用（已小写）
 static char    g_lastUnknown[64] = {0};      // 最后一个未启用应用（点托盘时前台会变成 shell）
@@ -138,6 +141,33 @@ static void AddWhitelist(const char* exe) {
     Log("whitelist += %s", exe);
 }
 
+// ---------- 共享状态（供已注入的 DLL 读取） ----------
+static void CreateShared() {
+    g_sharedMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                     sizeof(TsShared), TS_SHARED_NAME);
+    if (!g_sharedMap) { Log("shared map failed err=%lu", GetLastError()); return; }
+    g_shared = (TsShared*)MapViewOfFile(g_sharedMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TsShared));
+    if (!g_shared) { Log("map view failed err=%lu", GetLastError()); return; }
+    memset(g_shared, 0, sizeof(*g_shared));
+    g_shared->magic = TS_SHARED_MAGIC;
+    g_shared->ver   = 1;
+}
+
+static void PublishShared() {
+    if (!g_shared) return;
+    LONG n = 0;
+    for (int i = 0; i < g_wlN && n < TS_WL_MAX; ++i) {
+        size_t len = strlen(g_wl[i]);
+        if (len == 0 || len >= TS_WL_LEN) continue;
+        memcpy((void*)g_shared->wl[n], g_wl[i], len + 1);
+        ++n;
+    }
+    g_shared->wlCount = n;
+    InterlockedIncrement(&g_shared->gen);
+    Log("shared published: wl=%ld paused=%ld gen=%ld", (long)n, (long)g_shared->paused,
+        (long)g_shared->gen);
+}
+
 // ---------- 进程信息 ----------
 static bool ExeNameOf(DWORD pid, char* out, size_t cch) {
     out[0] = 0;
@@ -235,6 +265,27 @@ static void UnhookAll() {
     }
     Log("unhooked %d thread(s)", g_hookCount);
     g_hookCount = 0;
+}
+
+// 设置页改了白名单后：重读配置，把新加入的应用补挂上（移除的靠共享内存即时生效）
+static BOOL CALLBACK RescanProc(HWND h, LPARAM) {
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetAncestor(h, GA_ROOT) != h) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid) return TRUE;
+    char app[64];
+    if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return TRUE;
+    if (IsWhitelisted(app)) HookPid(pid);
+    return TRUE;
+}
+
+static void ReloadConfig() {
+    int before = g_wlN;
+    LoadConfig();
+    PublishShared();
+    Log("config reload: %d -> %d entries", before, g_wlN);
+    EnumWindows(RescanProc, 0);
 }
 
 // ---------- 聚合服务 ----------
@@ -510,6 +561,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 DestroyWindow(h);
                 return 0;
             }
+            if (g_evtReload && WaitForSingleObject(g_evtReload, 0) == WAIT_OBJECT_0) {
+                ReloadConfig();
+            }
             HandleForeground(GetForegroundWindow());
         }
         return 0;
@@ -577,7 +631,13 @@ int main(int argc, char** argv) {
     g_evtStop = CreateEventW(nullptr, TRUE, FALSE, TS_STOP_EVENT);
     if (g_evtStop) ResetEvent(g_evtStop);
 
+    // 设置变更通知（服务端写完 config.ini 后置位）
+    g_evtReload = CreateEventW(nullptr, FALSE, FALSE, TS_RELOAD_EVENT);
+    if (g_evtReload) ResetEvent(g_evtReload);
+
     LoadConfig();
+    CreateShared();
+    PublishShared();
 
     swprintf_s(g_dll, MAX_PATH, L"%s\\TypeStatCore.dll", g_dir);
     g_hDll = LoadLibraryW(g_dll);

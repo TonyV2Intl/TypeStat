@@ -105,6 +105,22 @@ static struct {
     int         retention = 365;
 } g_data;
 
+// ---------- 设置页 ----------
+struct SettingsState {
+    bool ok = false;
+    bool paused = false;
+    bool autostart = false;
+    int  retention = 365;
+    std::wstring mode;
+    std::vector<std::wstring> wl;
+    std::wstring err;
+    unsigned long long errTick = 0;
+};
+static SettingsState g_set;
+static int          g_view = 0;        // 0=统计 1=设置
+static std::wstring g_edit;            // 添加白名单的输入框
+static bool         g_editFocus = false;
+
 // ---------- 缩放 ----------
 static float g_scale = 1.0f;
 static UINT  g_dpi = 0;
@@ -317,40 +333,45 @@ static bool ParseJson(const std::string& s, JVal& out) {
 }
 
 // ---------- HTTP ----------
-static bool HttpGet(int port, const wchar_t* path, std::string& body) {
+static bool HttpSend(int port, const wchar_t* method, const wchar_t* path,
+                     const std::string& body, const std::string& token, std::string& out) {
     HINTERNET ses = WinHttpOpen(L"TypeStatUI/" TS_UI_VER_W,
                                 WINHTTP_ACCESS_TYPE_NO_PROXY,   // loopback 必须绕开系统代理
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;
-    WinHttpSetTimeouts(ses, 800, 800, 800, 1200);
+    WinHttpSetTimeouts(ses, 800, 800, 800, 1500);
 
     bool ok = false;
     HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", (INTERNET_PORT)port, 0);
     if (con) {
-        HINTERNET req = WinHttpOpenRequest(con, L"GET", path, nullptr,
+        HINTERNET req = WinHttpOpenRequest(con, method, path, nullptr,
                                            WINHTTP_NO_REFERER,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
         if (req) {
-            if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(req, nullptr)) {
-                DWORD code = 0, clen = sizeof(code);
-                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &code, &clen,
-                                    WINHTTP_NO_HEADER_INDEX);
-                if (code == 200) {
-                    body.clear();
-                    for (;;) {
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(req, &avail)) break;
-                        if (!avail) { ok = true; break; }
-                        std::string chunk(avail, '\0');
-                        DWORD got = 0;
-                        if (!WinHttpReadData(req, &chunk[0], avail, &got)) break;
-                        chunk.resize(got);
-                        body += chunk;
-                        if (body.size() > (1u << 20)) break;   // 单次响应上限 1MB
-                    }
+            std::wstring hdrs;
+            if (!token.empty()) {
+                hdrs += L"X-TypeStat-Token: ";
+                hdrs.append(token.begin(), token.end());
+                hdrs += L"\r\n";
+            }
+            if (body.size()) hdrs += L"Content-Type: application/json\r\n";
+            BOOL sent = WinHttpSendRequest(req,
+                              hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
+                              hdrs.empty() ? 0 : (DWORD)-1L,
+                              body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
+                              (DWORD)body.size(), (DWORD)body.size(), 0);
+            if (sent && WinHttpReceiveResponse(req, nullptr)) {
+                out.clear();
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req, &avail)) break;
+                    if (!avail) { ok = true; break; }
+                    std::string chunk(avail, '\0');
+                    DWORD got = 0;
+                    if (!WinHttpReadData(req, &chunk[0], avail, &got)) break;
+                    chunk.resize(got);
+                    out += chunk;
+                    if (out.size() > (1u << 20)) break;
                 }
             }
             WinHttpCloseHandle(req);
@@ -359,6 +380,10 @@ static bool HttpGet(int port, const wchar_t* path, std::string& body) {
     }
     WinHttpCloseHandle(ses);
     return ok;
+}
+
+static bool HttpGet(int port, const wchar_t* path, std::string& body) {
+    return HttpSend(port, L"GET", path, "", "", body);
 }
 
 // ---------- 装载 ----------
@@ -386,6 +411,109 @@ static bool ReadServerJson(int& port, std::string& token) {
     port = (int)p->asInt();
     if (t && t->t == JVal::STR) token = t->str;
     return port > 0 && port < 65536;
+}
+
+// ---------- 设置页：读写 ----------
+static void FillSettings(const JVal& root) {
+    g_set = SettingsState();
+    const JVal* okv = root.get("ok");
+    if (okv && okv->t == JVal::BOOL) g_set.ok = okv->b;
+    const JVal* p = root.get("paused");
+    if (p && p->t == JVal::BOOL) g_set.paused = p->b;
+    const JVal* r = root.get("retention_days");
+    if (r) g_set.retention = (int)r->asInt();
+    const JVal* a = root.get("autostart");
+    if (a && a->t == JVal::OBJ) {
+        const JVal* en = a->get("enabled");
+        if (en && en->t == JVal::BOOL) g_set.autostart = en->b;
+        const JVal* m = a->get("mode");
+        if (m) g_set.mode = m->asW();
+    }
+    const JVal* wl = root.get("whitelist");
+    if (wl && wl->t == JVal::ARR) {
+        for (const auto& e : wl->arr) {
+            std::wstring w = e.asW();
+            if (!w.empty()) g_set.wl.push_back(w);
+        }
+    }
+}
+
+static bool LoadSettings() {
+    int port = 0;
+    std::string token;
+    if (!ReadServerJson(port, token)) { g_set.ok = false; return false; }
+    std::string body;
+    if (!HttpSend(port, L"GET", L"/api/settings", "", token, body)) { g_set.ok = false; return false; }
+    JVal v;
+    if (!ParseJson(body, v)) { g_set.ok = false; return false; }
+    FillSettings(v);
+    return g_set.ok;
+}
+
+static bool PostSetting(const wchar_t* path, const std::string& json, std::wstring& err) {
+    int port = 0;
+    std::string token;
+    if (!ReadServerJson(port, token)) { err = L"统计服务未运行"; return false; }
+    std::string body;
+    if (!HttpSend(port, L"POST", path, json, token, body)) { err = L"请求失败：服务无响应"; return false; }
+    JVal v;
+    if (!ParseJson(body, v)) { err = L"响应解析失败"; return false; }
+    const JVal* okv = v.get("ok");
+    if (okv && okv->t == JVal::BOOL && okv->b) { FillSettings(v); return true; }
+    const JVal* e = v.get("error");
+    err = e ? e->asW() : L"操作失败";
+    return false;
+}
+
+static bool ValidExe(const std::wstring& s) {
+    if (s.empty() || s.size() > 31) return false;
+    bool dot = false;
+    for (wchar_t c : s) {
+        if (c == L'.') { dot = true; continue; }
+        bool okc = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'_' || c == L'-';
+        if (!okc) return false;
+    }
+    return dot;
+}
+
+static void SetErr(const std::wstring& e) { g_set.err = e; g_set.errTick = GetTickCount64(); }
+
+static void DoAction(int id) {
+    if (id == 1) { g_view = 0; g_editFocus = false; return; }
+    if (id == 2) { g_view = 1; LoadSettings(); return; }
+    if (id == 41) { g_editFocus = true; return; }
+
+    std::wstring err;
+    bool ok = true;
+    if (id == 10) {
+        ok = PostSetting(L"/api/settings/pause",
+                         g_set.paused ? "{\"paused\":false}" : "{\"paused\":true}", err);
+    } else if (id >= 20 && id <= 23) {
+        static const int kDays[4] = {90, 180, 365, 730};
+        char j[48];
+        sprintf_s(j, "{\"days\":%d}", kDays[id - 20]);
+        ok = PostSetting(L"/api/settings/retention", j, err);
+    } else if (id == 30) {
+        ok = PostSetting(L"/api/settings/autostart",
+                         g_set.autostart ? "{\"enabled\":false}" : "{\"enabled\":true}", err);
+    } else if (id == 40) {
+        if (!ValidExe(g_edit)) {
+            SetErr(L"进程名不合法：只能用小写字母、数字、点、下划线、连字符");
+            return;
+        }
+        std::string name(g_edit.begin(), g_edit.end());
+        std::string j = "{\"add\":\"" + name + "\"}";
+        ok = PostSetting(L"/api/settings/whitelist", j, err);
+        if (ok) g_edit.clear();
+    } else if (id >= 100) {
+        int i = id - 100;
+        if (i >= 0 && i < (int)g_set.wl.size()) {
+            std::string name(g_set.wl[i].begin(), g_set.wl[i].end());
+            std::string j = "{\"remove\":\"" + name + "\"}";
+            ok = PostSetting(L"/api/settings/whitelist", j, err);
+        }
+    }
+    if (!ok && !err.empty()) SetErr(err);
 }
 
 static void FillSummary(const JVal& root, Summary& s) {
@@ -501,6 +629,8 @@ static void LoadData() {
 
     SYSTEMTIME st; GetLocalTime(&st);
     swprintf_s(g_data.updated, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+
+    LoadSettings();   // 顺带刷新设置状态（暂停标记要反映到状态栏）
 }
 
 // ---------- 绘制基元（入参一律逻辑坐标） ----------
@@ -571,6 +701,132 @@ static std::wstring Compact(long long v) {
     size_t p = s.find(L".0万");
     if (p != std::wstring::npos) s.replace(p, 3, L"万");
     return s;
+}
+
+// ---------- 设置页：绘制 ----------
+struct Hit { RectF r; int id; };
+static std::vector<Hit> g_hits;
+
+static void HitAdd(const RectF& r, int id) { g_hits.push_back({r, id}); }
+
+static int HitTest(float x, float y) {
+    for (const auto& h : g_hits) {
+        if (x >= h.r.X && x <= h.r.X + h.r.Width &&
+            y >= h.r.Y && y <= h.r.Y + h.r.Height) return h.id;
+    }
+    return 0;
+}
+
+static void DrawBtn(Graphics& g, const RectF& r, const wchar_t* label, bool primary, bool danger = false) {
+    if (primary) {
+        FillRound(g, r, 8.f, g_theme->accent);
+        Txt(g, label, r, g_fRow, Color(255, 255, 255, 255), AL_CENTER);
+    } else {
+        FillRound(g, r, 8.f, g_theme->track);
+        StrokeRound(g, r, 8.f, g_theme->cardBorder, 1.f);
+        Txt(g, label, r, g_fRow, danger ? g_theme->off : g_theme->textPri, AL_CENTER);
+    }
+}
+
+static void CardHead(Graphics& g, const RectF& c, const wchar_t* title, const wchar_t* sub) {
+    Txt(g, title, RectF(c.X + 18.f, c.Y + 12.f, c.Width - 36.f, 22.f), g_fSection, g_theme->textPri);
+    Txt(g, sub, RectF(c.X + 18.f, c.Y + 36.f, c.Width - 200.f, 18.f), g_fSub, g_theme->textMuted);
+}
+
+static void SettingsCard(Graphics& g, const RectF& c) {
+    FillRound(g, c, 12.f, g_theme->card);
+    StrokeRound(g, c, 12.f, g_theme->cardBorder, 1.f);
+}
+
+static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) {
+    const float statusH = 34.f;
+    const float rowH = 84.f, gap = 12.f;
+    float y = top;
+
+    // 1) 统计开关
+    RectF c1(pad, y, w, rowH);
+    SettingsCard(g, c1);
+    CardHead(g, c1, L"统计开关",
+             g_set.paused ? L"已暂停：不再记录新按键，已有数据不变" : L"正在统计：只记字符数，不记内容");
+    RectF bp(c1.X + c1.Width - 18.f - 100.f, c1.Y + (rowH - 34.f) * 0.5f, 100.f, 34.f);
+    DrawBtn(g, bp, g_set.paused ? L"恢复统计" : L"暂停统计", g_set.paused);
+    HitAdd(bp, 10);
+    y += rowH + gap;
+
+    // 2) 保留期
+    RectF c2(pad, y, w, rowH);
+    SettingsCard(g, c2);
+    wchar_t sub2[96];
+    swprintf_s(sub2, L"超过保留期的按天明细会自动清理，当前 %d 天", g_set.retention);
+    CardHead(g, c2, L"数据保留期", sub2);
+    static const int kDays[4] = {90, 180, 365, 730};
+    const float bw = 70.f, bgap = 8.f;
+    float bx = c2.X + c2.Width - 18.f - (bw * 4.f + bgap * 3.f);
+    for (int i = 0; i < 4; ++i) {
+        RectF b(bx + i * (bw + bgap), c2.Y + (rowH - 32.f) * 0.5f, bw, 32.f);
+        wchar_t lab[16];
+        swprintf_s(lab, L"%d 天", kDays[i]);
+        DrawBtn(g, b, lab, g_set.retention == kDays[i]);
+        HitAdd(b, 20 + i);
+    }
+    y += rowH + gap;
+
+    // 3) 开机自启
+    RectF c3(pad, y, w, rowH);
+    SettingsCard(g, c3);
+    const wchar_t* modeDesc = L"未开启：需要手动启动或重新运行安装脚本";
+    if (g_set.mode == L"task") modeDesc = L"已通过计划任务在登录时启动（管理员权限）";
+    else if (g_set.mode == L"run") modeDesc = L"已注册当前用户登录时自启";
+    CardHead(g, c3, L"开机自启", modeDesc);
+    RectF ba(c3.X + c3.Width - 18.f - 100.f, c3.Y + (rowH - 34.f) * 0.5f, 100.f, 34.f);
+    DrawBtn(g, ba, g_set.autostart ? L"已开启" : L"已关闭", g_set.autostart);
+    HitAdd(ba, 30);
+    y += rowH + gap;
+
+    // 4) 白名单
+    float h = vh - statusH - 14.f - y;
+    if (h < 190.f) h = 190.f;
+    RectF c4(pad, y, w, h);
+    SettingsCard(g, c4);
+    CardHead(g, c4, L"统计的应用", L"只统计名单内的进程；移除后立即停止计数，无需重启");
+
+    float listTop = c4.Y + 62.f;
+    float listBottom = c4.Y + c4.Height - 52.f;
+    float colW = (c4.Width - 36.f - 16.f) * 0.5f;
+    int rows = (int)((listBottom - listTop) / 30.f);
+    if (rows < 1) rows = 1;
+    int cap = rows * 2;
+    for (size_t i = 0; i < g_set.wl.size() && (int)i < cap; ++i) {
+        int col = (int)i / rows, row = (int)i % rows;
+        float x = c4.X + 18.f + col * (colW + 16.f);
+        float yy = listTop + row * 30.f;
+        Txt(g, g_set.wl[i].c_str(), RectF(x, yy, colW - 64.f, 26.f), g_fRow, g_theme->textPri);
+        RectF rb(x + colW - 56.f, yy + 2.f, 52.f, 24.f);
+        DrawBtn(g, rb, L"移除", false, true);
+        HitAdd(rb, 100 + (int)i);
+    }
+    if (g_set.wl.empty()) {
+        Txt(g, L"名单为空：所有应用都不统计", RectF(c4.X + 18.f, listTop, colW * 2.f, 26.f),
+            g_fRow, g_theme->textMuted);
+    }
+
+    RectF eb(c4.X + 18.f, c4.Y + c4.Height - 44.f, c4.Width - 36.f - 100.f, 30.f);
+    FillRound(g, eb, 8.f, g_theme->bg);
+    StrokeRound(g, eb, 8.f, g_editFocus ? g_theme->accent : g_theme->cardBorder,
+                g_editFocus ? 1.6f : 1.f);
+    if (g_edit.empty() && !g_editFocus) {
+        Txt(g, L"输入进程名，例如 idea64.exe", RectF(eb.X + 10.f, eb.Y, eb.Width - 20.f, eb.Height),
+            g_fRow, g_theme->textMuted);
+    } else {
+        std::wstring shown = g_edit + (g_editFocus ? L"|" : L"");
+        Txt(g, shown.c_str(), RectF(eb.X + 10.f, eb.Y, eb.Width - 20.f, eb.Height),
+            g_fRow, g_theme->textPri);
+    }
+    HitAdd(eb, 41);
+
+    RectF ab(c4.X + c4.Width - 18.f - 90.f, c4.Y + c4.Height - 45.f, 90.f, 32.f);
+    DrawBtn(g, ab, L"添加", true);
+    HitAdd(ab, 40);
 }
 
 static void DrawCard(Graphics& g, const RectF& r, const wchar_t* label,
@@ -748,17 +1004,34 @@ static void Paint(HWND h, HDC hdc) {
     const float w = vw - pad * 2.f;
     const float statusH = 34.f;
 
+    g_hits.clear();
+
     // 标题
-    Txt(g, L"打字统计", RectF(pad, 16.f, 320.f, 30.f), g_fTitle, g_theme->textPri);
+    Txt(g, g_view == 1 ? L"设置" : L"打字统计", RectF(pad, 16.f, 240.f, 30.f), g_fTitle,
+        g_theme->textPri);
     Txt(g, g_data.serverUp ? L"只统计字符数量，不记录任何输入内容" : g_data.err,
-        RectF(pad, 46.f, 560.f, 20.f), g_fSub,
+        RectF(pad, 46.f, w - 320.f, 20.f), g_fSub,
         g_data.serverUp ? g_theme->textMuted : g_theme->off);
+
+    // 右上角导航
+    {
+        const float nw = 62.f, nh = 28.f, ng = 8.f;
+        float nx = pad + w - (nw * 2.f + ng);
+        RectF b1(nx, 16.f, nw, nh), b2(nx + nw + ng, 16.f, nw, nh);
+        DrawBtn(g, b1, L"统计", g_view == 0);
+        DrawBtn(g, b2, L"设置", g_view == 1);
+        HitAdd(b1, 1);
+        HitAdd(b2, 2);
+    }
 
     wchar_t upd[64];
     swprintf_s(upd, L"更新于 %s · F5 刷新", g_data.updated);
-    Txt(g, upd, RectF(pad + w - 300.f, 28.f, 300.f, 20.f), g_fSub,
+    Txt(g, upd, RectF(pad + w - 300.f, 46.f, 300.f, 20.f), g_fSub,
         g_theme->textMuted, AL_RIGHT);
 
+    if (g_view == 1) {
+        PaintSettings(g, pad, 78.f, w, vh);
+    } else {
     // 三张卡片
     const float cardY = 82.f, cardH = 104.f, gap = 16.f;
     const float cw = (w - gap * 2.f) / 3.f;
@@ -784,24 +1057,28 @@ static void Paint(HWND h, HDC hdc) {
 
     DrawApps(g, pad, colY, leftW, colH);
     DrawChart(g, pad + leftW + gapX, colY, rightW, colH);
+    }
 
     // 状态栏
     const float sy = vh - statusH;
     FillRound(g, RectF(0.f, sy, vw, 1.f), 0.f, g_theme->divider);
 
     const float dotR = 3.5f;
+    bool pausedNow = g_set.ok && g_set.paused;
     FillRound(g, RectF(pad, sy + statusH * 0.5f - dotR, dotR * 2.f, dotR * 2.f), dotR,
-              g_data.serverUp ? g_theme->ok : g_theme->off);
-    Txt(g, g_data.serverUp ? L"统计服务运行中" : L"统计服务未运行",
+              !g_data.serverUp ? g_theme->off : (pausedNow ? g_theme->textMuted : g_theme->ok));
+    Txt(g, !g_data.serverUp ? L"统计服务未运行" : (pausedNow ? L"统计已暂停" : L"统计服务运行中"),
         RectF(pad + 12.f, sy, 180.f, statusH), g_fStatus,
-        g_data.serverUp ? g_theme->textSec : g_theme->off);
+        !g_data.serverUp ? g_theme->off : (pausedNow ? g_theme->textMuted : g_theme->textSec));
 
     wchar_t mid[96];
     swprintf_s(mid, L"保留期 %d 天", g_data.retention);
     Txt(g, mid, RectF(pad + 132.f, sy, 140.f, statusH), g_fStatus, g_theme->textMuted);
     Txt(g, L"·", RectF(pad + 260.f, sy, 12.f, statusH), g_fStatus, g_theme->textMuted);
-    Txt(g, L"数据仅存本机，不含输入内容", RectF(pad + 274.f, sy, 260.f, statusH),
-        g_fStatus, g_theme->textMuted);
+    bool toast = !g_set.err.empty() && (GetTickCount64() - g_set.errTick) < 6000;
+    Txt(g, toast ? g_set.err.c_str() : L"数据仅存本机，不含输入内容",
+        RectF(pad + 274.f, sy, 420.f, statusH), g_fStatus,
+        toast ? g_theme->off : g_theme->textMuted);
     Txt(g, L"v" TS_UI_VER_W, RectF(pad + w - 120.f, sy, 120.f, statusH),
         g_fStatus, g_theme->textMuted, AL_RIGHT);
 
@@ -880,9 +1157,43 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
         return 0;
 
+    case WM_LBUTTONDOWN: {
+        float x = (float)(short)LOWORD(lp) / g_scale;
+        float y = (float)(short)HIWORD(lp) / g_scale;
+        int id = HitTest(x, y);
+        if (!id) {
+            if (g_view == 1) { g_editFocus = false; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
+        DoAction(id);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+
     case WM_KEYDOWN:
         if (wp == VK_F5) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
+        else if (wp == VK_RETURN && g_view == 1 && g_editFocus) {
+            DoAction(40);
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_ESCAPE && g_editFocus) {
+            g_editFocus = false;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
+
+    case WM_CHAR:
+        if (g_view == 1 && g_editFocus) {
+            if (wp == 8) {
+                if (!g_edit.empty()) g_edit.pop_back();
+            } else if (wp >= 32 && wp < 127 && g_edit.size() < 31) {
+                wchar_t c = (wchar_t)wp;
+                if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+                g_edit.push_back(c);
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        break;
 
     case WM_CLOSE:
         DestroyWindow(h);
@@ -972,6 +1283,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     if (!h) { GdiplusShutdown(gdip); return 1; }
 
     LoadData();
+    {   // 测试钩子：TYPESTAT_UI_VIEW=settings 直接打开设置页
+        wchar_t v[32] = {0};
+        if (GetEnvironmentVariableW(L"TYPESTAT_UI_VIEW", v, 32) > 0 && _wcsicmp(v, L"settings") == 0) {
+            g_view = 1;
+            LoadSettings();
+        }
+    }
     ShowWindow(h, show);
     UpdateWindow(h);
 

@@ -104,7 +104,37 @@ static void InitAppName() {
     strncpy_s(g_app, sizeof(g_app), tmp, sizeof(g_app) - 1);
 }
 
+// ---------- 运行时开关（暂停 / 白名单） ----------
+// 共享内存由加载器创建；读不到就当作"不暂停"，避免手工注入时整条链路失效。
+static TsShared* g_shared = nullptr;
+static LONG      g_sharedMiss = 0;
+
+static bool TsSuppressed() {
+    if (!g_shared) {
+        if (g_sharedMiss > 0 && (g_sharedMiss++ % 64) != 0) return false;   // 每秒最多试一次
+        g_sharedMiss = 1;
+        HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, TS_SHARED_NAME);
+        if (h) {
+            g_shared = (TsShared*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(TsShared));
+            CloseHandle(h);
+            if (g_shared && g_shared->magic != TS_SHARED_MAGIC) g_shared = nullptr;
+        }
+        if (!g_shared) return false;
+    }
+    if (g_shared->paused) return true;
+
+    LONG n = g_shared->wlCount;
+    if (n <= 0 || !g_app[0]) return false;
+    if (n > TS_WL_MAX) n = TS_WL_MAX;
+    for (LONG i = 0; i < n; ++i) {
+        if (_stricmp(g_shared->wl[i], g_app) == 0) return false;
+    }
+    return true;   // 名单非空且自己不在其中
+}
+
 static void Emit(uint16_t kind, uint16_t flags, uint32_t chars) {
+    if (TsSuppressed()) return;   // 暂停中，或本进程已被移出白名单
+
     switch (kind) {
     case TK_COMMIT:   InterlockedIncrement(&g_sumCommit);   break;
     case TK_PASSTHRU: InterlockedIncrement(&g_sumPassthru); break;

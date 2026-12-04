@@ -53,9 +53,28 @@ enum TsFlag : uint16_t {
 #define TS_SERVER_JSON  L"server.json"
 #define TS_STOP_EVENT   L"Local\\TypeStat.Stop"
 #define TS_SERVER_STOP  L"Local\\TypeStat.ServerStop"
+#define TS_RELOAD_EVENT L"Local\\TypeStat.Reload"
+#define TS_SHARED_NAME  L"Local\\TypeStat.Shared"
+#define TS_CONFIG_MUTEX L"Local\\TypeStat.Config"
 #define TS_LOG_MUTEX    L"Local\\TypeStat.Log"
 #define TS_INSTANCE     L"Local\\TypeStat.Loader"
 #define TS_SERVER_INST  L"Local\\TypeStat.Server"
+
+// 加载器与已注入 DLL 之间的运行时状态（只读共享，不改事件格式）
+//   paused : 1 = 暂停统计，DLL 直接丢弃事件
+//   wlCount: 0 = 不限名单（兼容未启用共享的老版本）；>0 时 DLL 只统计名单内进程
+#define TS_SHARED_MAGIC 0x54535331u   // 'TSS1'
+#define TS_WL_MAX       32
+#define TS_WL_LEN       32
+
+struct TsShared {
+    uint32_t magic;
+    uint32_t ver;
+    volatile LONG paused;
+    volatile LONG gen;        // 白名单代数，每次重载 +1（供调试）
+    volatile LONG wlCount;
+    char wl[TS_WL_MAX][TS_WL_LEN];
+};
 
 // 取 %ProgramData%\TypeStat，失败退 %LOCALAPPDATA%\TypeStat
 inline bool TsDataDir(wchar_t* out, size_t cch) {

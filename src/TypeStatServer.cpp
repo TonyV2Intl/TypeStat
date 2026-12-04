@@ -34,7 +34,8 @@
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------
-static wchar_t  g_dir[MAX_PATH];
+static wchar_t  g_dir[MAX_PATH];       // 数据目录（events/db/server.json）
+static wchar_t  g_exeDir[MAX_PATH];    // 安装目录（config.ini 与各二进制所在处）
 static sqlite3* g_db = nullptr;
 static SOCKET   g_listen = INVALID_SOCKET;
 static HANDLE   g_hStop = nullptr;
@@ -190,15 +191,22 @@ static void MetaSetInt(const char* key, long long v) {
     sqlite3_finalize(st);
 }
 
+static int RetentionDays() {
+    long long v = MetaGetInt("retention_days", TS_RETENTION_DAYS);
+    if (v < 30) v = 30;
+    if (v > 3650) v = 3650;
+    return (int)v;
+}
+
 static void PruneOld() {
-    // 保留期目前是编译期常量；做成可调时改为读 config.ini 的 retention_days
+    int days = RetentionDays();
     char sql[192];
     sprintf_s(sql, "DELETE FROM buckets WHERE day < "
-                   "strftime('%%Y-%%m-%%d','now','localtime','-%d day');", TS_RETENTION_DAYS);
+                   "strftime('%%Y-%%m-%%d','now','localtime','-%d day');", days);
     int n = sqlite3_exec(g_db, sql, nullptr, nullptr, nullptr);
     if (n == SQLITE_OK) {
         int del = sqlite3_changes(g_db);
-        if (del > 0) Log("pruned %d bucket row(s) older than %d days", del, TS_RETENTION_DAYS);
+        if (del > 0) Log("pruned %d bucket row(s) older than %d days", del, days);
     }
 }
 
@@ -424,6 +432,8 @@ static const char* Reason(int code) {
     case 401: return "Unauthorized";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
+    case 500: return "Internal Server Error";
     default:  return "Error";
     }
 }
@@ -482,6 +492,236 @@ static bool ParseQuery(const std::string& target, std::string& path, std::string
     return true;
 }
 
+// ---------- 设置：白名单 / 保留期 / 暂停 / 开机自启 ----------
+// 单一写者原则：所有设置改动都走这里，UI 不直接碰 config.ini。
+static HANDLE      g_cfgMtx = nullptr;
+static HANDLE      g_shMap  = nullptr;
+static TsShared*   g_sh     = nullptr;
+
+static void ConfigPath(wchar_t* out, size_t cch) {
+    swprintf_s(out, cch, L"%s\\%s", g_exeDir[0] ? g_exeDir : g_dir, TS_CONFIG_NAME);
+}
+
+static void SharedAttach() {
+    if (g_sh) return;
+    g_shMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, TS_SHARED_NAME);
+    if (!g_shMap) return;
+    g_sh = (TsShared*)MapViewOfFile(g_shMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TsShared));
+    if (g_sh && g_sh->magic != TS_SHARED_MAGIC) g_sh = nullptr;
+}
+
+static bool PausedNow() {
+    SharedAttach();
+    if (g_sh) return g_sh->paused != 0;
+    return MetaGetInt("paused", 0) != 0;
+}
+
+static void SetPaused(bool on) {
+    MetaSetInt("paused", on ? 1 : 0);
+    SharedAttach();
+    if (g_sh) g_sh->paused = on ? 1 : 0;
+    Log("paused=%d", (int)on);
+}
+
+// 读 [whitelist] 段；文件不存在时返回默认名单（与加载器保持一致）
+static bool ConfigReadList(std::vector<std::string>& out) {
+    out.clear();
+    wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        out = {"chrome.exe", "msedge.exe", "notepad.exe", "winword.exe"};
+        return false;
+    }
+    char buf[8192] = {0};
+    DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+
+    std::string all(buf, got), cur;
+    bool inWl = false;
+    for (size_t i = 0; i <= all.size(); ++i) {
+        char c = (i < all.size()) ? all[i] : '\n';
+        if (c == '\r') continue;
+        if (c != '\n') { cur += c; continue; }
+        std::string line = cur; cur.clear();
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos) continue;
+        line.erase(0, a);
+        if (!line.empty() && line[0] == '[') { inWl = (_stricmp(line.c_str(), "[whitelist]") == 0); continue; }
+        if (!inWl || line[0] == '#' || line[0] == ';') continue;
+        size_t eq = line.find_first_of("= \t");
+        if (eq != std::string::npos) line.erase(eq);
+        for (auto& ch : line) ch = (char)tolower((unsigned char)ch);
+        if (!line.empty() && out.size() < TS_WL_MAX) out.push_back(line);
+    }
+    return true;
+}
+
+static bool ConfigWriteList(const std::vector<std::string>& list) {
+    wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
+    std::string s = "# TypeStat 配置\r\n"
+                    "# 只统计下列进程；其余应用不挂钩、不注入\r\n"
+                    "# 一行一个 exe 名，不区分大小写；在设置页修改后立即生效\r\n"
+                    "[whitelist]\r\n";
+    for (const auto& e : list) { s += e; s += "\r\n"; }
+
+    wchar_t tmp[MAX_PATH];
+    swprintf_s(tmp, MAX_PATH, L"%s.tmp", path);
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
+    CloseHandle(h);
+    return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+// 白名单字符集：小写字母、数字、点、下划线、连字符；必须短于事件里的 12 字节
+static bool CleanExe(std::string& s) {
+    if (s.empty() || s.size() > 31) return false;
+    for (auto& c : s) {
+        c = (char)tolower((unsigned char)c);
+        bool okc = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!okc) return false;
+    }
+    return s.find('.') != std::string::npos;
+}
+
+// ---------- 开机自启 ----------
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static bool RunKeyValue(std::wstring& val) {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    DWORD cb = sizeof(buf) - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"TypeStat", RRF_RT_REG_SZ, nullptr, buf, &cb) != ERROR_SUCCESS)
+        return false;
+    val = buf;
+    return !val.empty();
+}
+
+static bool TaskExists() {
+    wchar_t cmd[] = L"schtasks /query /tn TypeStat";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) return false;
+    DWORD code = 1;
+    if (WaitForSingleObject(pi.hProcess, 2500) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else { TerminateProcess(pi.hProcess, 1); code = 1; }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+static bool TaskDelete() {
+    wchar_t cmd[] = L"schtasks /delete /tn TypeStat /f";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) return false;
+    DWORD code = 1;
+    if (WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else { TerminateProcess(pi.hProcess, 1); code = 1; }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+static const char* AutostartMode() {
+    std::wstring v;
+    if (RunKeyValue(v)) return "run";
+    if (TaskExists()) return "task";
+    return "none";
+}
+
+static bool AutostartEnable(std::string& err) {
+    if (TaskExists()) return true;   // 计划任务已经能自启，不再重复注册
+    wchar_t exe[MAX_PATH];
+    swprintf_s(exe, MAX_PATH, L"%s\\TypeStatLoader.exe", g_exeDir[0] ? g_exeDir : g_dir);
+    wchar_t val[MAX_PATH + 8];
+    swprintf_s(val, MAX_PATH + 8, L"\"%s\"", exe);
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &k, nullptr) != ERROR_SUCCESS) {
+        err = "无法写入注册表 Run 键";
+        return false;
+    }
+    LONG rc = RegSetValueExW(k, L"TypeStat", 0, REG_SZ, (const BYTE*)val,
+                             (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS) { err = "写入 Run 键失败"; return false; }
+    return true;
+}
+
+static bool AutostartDisable(std::string& err) {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, L"TypeStat");
+        RegCloseKey(k);
+    }
+    if (TaskExists()) {
+        if (!TaskDelete()) {
+            err = "计划任务需要管理员权限删除，请以管理员身份运行安装脚本的 -NoAutoStart";
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------- 极简 JSON 取值（只处理本接口自己的请求体） ----------
+static bool JsonStrField(const std::string& b, const char* key, std::string& out) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = b.find(pat);
+    if (p == std::string::npos) return false;
+    p = b.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    p = b.find('"', p);
+    if (p == std::string::npos) return false;
+    size_t e = b.find('"', p + 1);
+    if (e == std::string::npos) return false;
+    out = b.substr(p + 1, e - p - 1);
+    return true;
+}
+
+static bool JsonBoolField(const std::string& b, const char* key, bool& out) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = b.find(pat);
+    if (p == std::string::npos) return false;
+    p = b.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    size_t v = b.find_first_not_of(" \t\r\n", p + 1);
+    if (v == std::string::npos) return false;
+    if (b.compare(v, 4, "true") == 0) { out = true; return true; }
+    if (b.compare(v, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+static bool JsonIntField(const std::string& b, const char* key, int& out) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = b.find(pat);
+    if (p == std::string::npos) return false;
+    p = b.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    out = atoi(b.c_str() + p + 1);
+    return true;
+}
+
+static std::string SettingsJson() {
+    std::vector<std::string> wl;
+    ConfigReadList(wl);
+    const char* mode = AutostartMode();
+    std::string s;
+    Appendf(s, "{\"ok\":true,\"paused\":%s,\"retention_days\":%d,"
+               "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"whitelist\":[",
+            PausedNow() ? "true" : "false", RetentionDays(),
+            strcmp(mode, "none") ? "true" : "false", mode);
+    for (size_t i = 0; i < wl.size(); ++i)
+        Appendf(s, "%s\"%s\"", i ? "," : "", wl[i].c_str());
+    Appendf(s, "]}");
+    return s;
+}
+
 static void ResetAll() {
     if (!g_db) return;
     sqlite3_exec(g_db, "DELETE FROM buckets;", nullptr, nullptr, nullptr);
@@ -493,11 +733,21 @@ static void HandleClient(SOCKET c) {
     std::string req;
     char buf[4096];
     DWORD t0 = GetTickCount();
-    while (req.size() < 32768 && GetTickCount() - t0 < 1500) {
+    size_t hdr = std::string::npos, need = 0;
+    while (req.size() < 65536 && GetTickCount() - t0 < 1500) {
         int n = recv(c, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, (size_t)n);
-        if (req.find("\r\n\r\n") != std::string::npos) break;
+        if (hdr == std::string::npos) {
+            hdr = req.find("\r\n\r\n");
+            if (hdr != std::string::npos) {
+                std::string cl = HeaderValue(req.substr(0, hdr), "Content-Length");
+                long v = atol(cl.c_str());
+                if (v < 0) v = 0;
+                need = hdr + 4 + (size_t)v;
+            }
+        }
+        if (hdr != std::string::npos && req.size() >= need) break;
     }
     if (req.empty()) return;
 
@@ -510,6 +760,12 @@ static void HandleClient(SOCKET c) {
     std::string path, range;
     ParseQuery(target, path, range);
 
+    std::string body;
+    {
+        size_t hp = req.find("\r\n\r\n");
+        if (hp != std::string::npos) body = req.substr(hp + 4);
+    }
+
     bool isPost = _stricmp(method, "POST") == 0;
     bool isGet  = _stricmp(method, "GET") == 0;
 
@@ -521,7 +777,7 @@ static void HandleClient(SOCKET c) {
                    "\"retention_days\":%d}",
                 GetCurrentProcessId(), TS_SERVER_VER,
                 (unsigned long)((GetTickCount() - g_startTick) / 1000),
-                MetaGetInt("ingest_offset", 0), g_lastIngest, g_lastAdded, TS_RETENTION_DAYS);
+                MetaGetInt("ingest_offset", 0), g_lastIngest, g_lastAdded, RetentionDays());
         Respond(c, 200, s);
         return;
     }
@@ -556,6 +812,117 @@ static void HandleClient(SOCKET c) {
         }
         Respond(c, 200, "{\"ok\":true}");
         SetEvent(g_hStop);
+        return;
+    }
+
+    if (path == "/api/settings" || path.rfind("/api/settings/", 0) == 0) {
+        if (HeaderValue(req, "X-TypeStat-Token") != g_token) {
+            Respond(c, 401, "{\"ok\":false,\"error\":\"token\"}");
+            return;
+        }
+        if (path == "/api/settings") {
+            if (!isGet) { Respond(c, 405, "{\"ok\":false,\"error\":\"method\"}"); return; }
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+        if (!isPost) { Respond(c, 405, "{\"ok\":false,\"error\":\"method\"}"); return; }
+
+        if (g_cfgMtx) WaitForSingleObject(g_cfgMtx, 1500);
+
+        if (path == "/api/settings/whitelist") {
+            std::vector<std::string> wl;
+            ConfigReadList(wl);
+            std::string name;
+            if (JsonStrField(body, "add", name)) {
+                if (!CleanExe(name)) {
+                    if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                    Respond(c, 400, "{\"ok\":false,\"error\":\"invalid name\"}");
+                    return;
+                }
+                bool dup = false;
+                for (auto& e : wl) if (e == name) dup = true;
+                if (!dup) {
+                    if (wl.size() >= TS_WL_MAX) {
+                        if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                        Respond(c, 409, "{\"ok\":false,\"error\":\"whitelist full\"}");
+                        return;
+                    }
+                    wl.push_back(name);
+                }
+            } else if (JsonStrField(body, "remove", name)) {
+                CleanExe(name);
+                for (size_t i = 0; i < wl.size(); ++i) {
+                    if (wl[i] == name) { wl.erase(wl.begin() + i); break; }
+                }
+            } else {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"need add or remove\"}");
+                return;
+            }
+            bool ok = ConfigWriteList(wl);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            if (!ok) {
+                Respond(c, 500, "{\"ok\":false,\"error\":\"write config failed\"}");
+                return;
+            }
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, TS_RELOAD_EVENT);
+            if (ev) { SetEvent(ev); CloseHandle(ev); }
+            Log("whitelist changed: %d entries", (int)wl.size());
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/retention") {
+            int days = 0;
+            if (!JsonIntField(body, "days", days) || days < 30 || days > 3650) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"days out of range\"}");
+                return;
+            }
+            MetaSetInt("retention_days", days);
+            PruneOld();
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            Log("retention=%d days", days);
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/pause") {
+            bool on = false;
+            if (!JsonBoolField(body, "paused", on)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"need paused\"}");
+                return;
+            }
+            SetPaused(on);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/autostart") {
+            bool on = false;
+            if (!JsonBoolField(body, "enabled", on)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"need enabled\"}");
+                return;
+            }
+            std::string err;
+            bool ok = on ? AutostartEnable(err) : AutostartDisable(err);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            if (!ok) {
+                std::string j;
+                Appendf(j, "{\"ok\":false,\"error\":\"%s\"}", err.c_str());
+                Respond(c, 409, j);
+                return;
+            }
+            Log("autostart=%d", (int)on);
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+        Respond(c, 404, "{\"ok\":false,\"error\":\"not found\"}");
         return;
     }
 
@@ -637,7 +1004,10 @@ static int RunServer(int fixedPort) {
     if (listen(g_listen, SOMAXCONN) != 0) return 5;
 
     if (!DbOpen(true) || !DbInitSchema()) return 5;
+    g_cfgMtx = CreateMutexW(nullptr, FALSE, TS_CONFIG_MUTEX);
     PruneOld();
+    // 把上次会话的暂停状态同步到共享内存，避免重启后"界面显示暂停、实际在计数"
+    SetPaused(MetaGetInt("paused", 0) != 0);
     MakeToken();
     WriteServerJson(port);
     g_startTick = GetTickCount();
@@ -736,6 +1106,14 @@ static int CliReset() {
 
 int main(int argc, char** argv) {
     if (!TsDataDir(g_dir, MAX_PATH)) return 2;
+    {
+        wchar_t self[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            wchar_t* slash = wcsrchr(self, L'\\');
+            if (slash) { *slash = 0; wcscpy_s(g_exeDir, MAX_PATH, self); }
+        }
+    }
 
     const char* query = nullptr;
     bool ingestOnce = false, doReset = false, doStop = false;
