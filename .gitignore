@@ -38,5 +38,10 @@ docs/assets/**/*.png
 *.swp
 .DS_Store
 
+# 本地回归截图
+/shots*/
+/probe8s/
+/*.png
+
 # 会话数据
 .codebuddy/

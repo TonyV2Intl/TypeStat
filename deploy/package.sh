@@ -50,6 +50,7 @@ mkdir -p "$STAGE/payload"
 cp dist/TypeStatLoader.exe dist/TypeStatServer.exe dist/TypeStatUI.exe dist/TypeStatCore.dll "$STAGE/payload/"
 cp deploy/payload/config.ini "$STAGE/payload/"
 cp deploy/install.ps1 deploy/uninstall.ps1 deploy/verify.ps1 deploy/README.txt "$STAGE/"
+cp LICENSE "$STAGE/"
 
 # 统一换行：脚本与文本用 CRLF，避免老记事本显示成一整行
 python3 - "$STAGE" <<'PY'

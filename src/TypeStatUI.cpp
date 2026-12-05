@@ -31,8 +31,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.3.0"
-#define TS_UI_VER_W  L"0.3.0"
+#define TS_UI_VER    "0.4.0"
+#define TS_UI_VER_W  L"0.4.0"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -101,16 +101,9 @@ static bool ReadSysDark() {
 }
 
 // 应用主题：先切客户区配色指针，再把 DWM 标题栏切到一致的模式。
-// TYPESTAT_UI_THEME=dark|light 可强制覆盖（测试钩子），优先于注册表。
 // 返回值：主题是否发生了变化（调用方据此决定要不要重绘）。
 static bool ApplyTheme(HWND h) {
-    int forced = -1;
-    wchar_t b[8] = {0};
-    if (GetEnvironmentVariableW(L"TYPESTAT_UI_THEME", b, 8) > 0) {
-        if (_wcsicmp(b, L"dark") == 0) forced = 1;
-        else if (_wcsicmp(b, L"light") == 0) forced = 0;
-    }
-    bool dark = (forced >= 0) ? (forced == 1) : ReadSysDark();
+    bool dark = ReadSysDark();
     const Theme* want = dark ? &kDark : &kLight;
     bool changed = (want != g_theme);
     g_theme = want;
@@ -1661,14 +1654,6 @@ static void Paint(HWND h, HDC hdc) {
 }
 
 // ---------- 窗口 ----------
-// 仅用于自动化验证：TYPESTAT_UI_SCALE=1.5 可强制以 150% 排版截图
-static float ForceScale() {
-    wchar_t b[16] = {0};
-    if (GetEnvironmentVariableW(L"TYPESTAT_UI_SCALE", b, 16) <= 0) return 0.f;
-    float v = (float)_wtof(b);
-    return (v >= 1.0f && v <= 4.0f) ? v : 0.f;
-}
-
 static void ApplyDpi(HWND h) {
     typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
     static GetDpiForWindowFn fn = nullptr;
@@ -1683,8 +1668,6 @@ static void ApplyDpi(HWND h) {
     if (dpi == g_dpi && g_fTitle) return;
     g_dpi = dpi;
     g_scale = (float)dpi / 96.f;
-    float forced = ForceScale();
-    if (forced > 0.f) g_scale = forced;
     CreateFonts();
 }
 
@@ -1889,13 +1872,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     RECT wa = {0, 0, 1024, 768};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int cw = 980, ch = 660;
-    bool envWH = false;   // 测试钩子强制尺寸时跳过位置恢复，避免互相干扰
-    {
-        // 测试钩子：TYPESTAT_UI_W/H 覆盖初始客户区（逻辑像素），用于在 1024×768 上验证 150% 排版
-        wchar_t b[16];
-        if (GetEnvironmentVariableW(L"TYPESTAT_UI_W", b, 16) > 0) { int v = _wtoi(b); if (v >= 640) { cw = v; envWH = true; } }
-        if (GetEnvironmentVariableW(L"TYPESTAT_UI_H", b, 16) > 0) { int v = _wtoi(b); if (v >= 420) { ch = v; envWH = true; } }
-    }
     RECT probe = {0, 0, cw, ch};
     AdjustWindowRectEx(&probe, WS_OVERLAPPEDWINDOW, FALSE, 0);
     int maxW = (wa.right - wa.left) - 8;
@@ -1919,7 +1895,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     // 窗口位置记忆：恢复上次外框 (x,y,w,h)。ClampWinRect 校验失败（拔副屏、
     // 改分辨率后原坐标落在屏幕外）就保持默认居中，宁可回到起点也不丢窗口。
     RECT saved;
-    if (!envWH && LoadWinPos(saved) && ClampWinRect(saved)) {
+    if (LoadWinPos(saved) && ClampWinRect(saved)) {
         wx = saved.left;  wy = saved.top;
         ww = saved.right - saved.left;
         wh = saved.bottom - saved.top;
@@ -1933,15 +1909,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
 
     ShowWindow(h, show);
     UpdateWindow(h);
-
-    {   // 测试钩子：TYPESTAT_UI_VIEW=settings 直接打开设置页
-        wchar_t v[32] = {0};
-        if (GetEnvironmentVariableW(L"TYPESTAT_UI_VIEW", v, 32) > 0 && _wcsicmp(v, L"settings") == 0) {
-            g_view = 1;
-            LoadSettings();
-            InvalidateRect(h, nullptr, FALSE);
-        }
-    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

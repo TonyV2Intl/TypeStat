@@ -257,7 +257,7 @@ struct SinkHolder {
 
 static SinkHolder g_sinks[8];   // 与 g_slots 同下标
 
-class CEditSink : public ITfTextEditSink {
+class CEditSink final : public ITfTextEditSink {
     LONG         _ref = 1;
     ThreadState* _ts;
 public:
@@ -365,7 +365,7 @@ public:
     }
 };
 
-class CFocusSink : public ITfThreadMgrEventSink {
+class CFocusSink final : public ITfThreadMgrEventSink {
     LONG         _ref = 1;
     ThreadState* _ts;
 public:

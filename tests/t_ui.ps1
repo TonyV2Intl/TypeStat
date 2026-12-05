@@ -110,17 +110,9 @@ try {
     $q2 = & "C:\ProgramData\TypeStat\TypeStatServer.exe" --query today 2>$null
     L ("C api after ui close ok=" + ($q2 -match '"chars"'))
 
-    # ---------- 150%：逻辑 660×440 → 物理 990×660，整屏放得下 ----------
-    $env:TYPESTAT_UI_SCALE = "1.5"
-    $env:TYPESTAT_UI_W = "660"
-    $env:TYPESTAT_UI_H = "440"
-    $p3 = Start-Process "C:\ProgramData\TypeStat\TypeStatUI.exe" -PassThru
-    Start-Sleep -Milliseconds 3000
-    $p3.Refresh()
-    L ("D scale150 hwnd=$($p3.MainWindowHandle) " + $(if ($p3.MainWindowHandle -ne 0) { RectOf $p3.MainWindowHandle } else { "" }))
-    if ($p3.MainWindowHandle -ne 0) { [Ime4]::Force($p3.MainWindowHandle); Start-Sleep -Milliseconds 500 }
-    Shot "C:\Windows\Temp\ui_150.png"
-    $env:TYPESTAT_UI_SCALE = ""; $env:TYPESTAT_UI_W = ""; $env:TYPESTAT_UI_H = ""
+    # ---------- 150% ----------
+    # v0.4 起发布版不再包含 TYPESTAT_UI_SCALE/W/H 测试钩子。
+    # 需要复测高 DPI 时，请在显示设置里把缩放切到 150% 后重跑本脚本。
     Get-Process TypeStatUI -ErrorAction SilentlyContinue | Stop-Process -Force
 } catch {
     L ("EXCEPTION: " + $_.Exception.Message)

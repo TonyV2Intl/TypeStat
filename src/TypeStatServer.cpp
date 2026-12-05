@@ -30,7 +30,7 @@
 #include "common.h"
 #include "sqlite3.h"
 
-#define TS_SERVER_VER "0.3.0"
+#define TS_SERVER_VER "0.4.0"
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------
@@ -287,7 +287,7 @@ static int IngestOnce() {
         }
         if (!app[0]) { skipped++; continue; }
 
-        SYSTEMTIME local = {0};
+        SYSTEMTIME local{};
         long long unixSec = FileTimeToUnix(e.ts);
         char day[16];
         if (FileTimeToLocal(e.ts, local)) {
@@ -1091,7 +1091,7 @@ static int RunServer(int fixedPort) {
     g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (g_listen == INVALID_SOCKET) { Log("socket failed"); return 5; }
 
-    sockaddr_in addr = {0};
+    sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((u_short)(fixedPort > 0 ? fixedPort : 0));

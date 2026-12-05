@@ -1,29 +1,28 @@
 # TypeStat
 
-> **开发中，未完成正式版 Win11 和 SAC 验证，不建议普通用户安装。**
-
-一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
+> 一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
+>
+> 当前版本 **v0.4.0（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
 
 采集走 TSF（Text Services Framework），在输入法把文字送进编辑框的那一刻记一个字符数。
 事件按 40 字节定长追加到本地文件，由单独的聚合进程入库（SQLite），界面只读本机 HTTP 接口。
 
 ---
 
-## 现在能用什么
+## 功能简介
 
-| 能力 | 状态 |
+| 能力 | 说明 |
 |---|---|
-| 上屏 / 英文直通 / 粘贴 / 取消 四类事件判定 | 可用，三样本（记事本 / Chrome / Word）对账一致 |
-| 白名单加载（线程级窗口钩子） | 可用，默认 Chrome / Edge / 记事本 / Word |
-| 本地聚合 + SQLite + 365 天保留 | 可用 |
-| 原生统计界面（今日 / 昨日 / 累计、按应用、7 天柱状图） | 可用，高 DPI 已适配 |
-| 开机自启、静默安装、卸载 | 可用，见 `deploy/` |
-| 密码框排除 | Chrome / Edge 可识别；Word 密码对话框收不到事件 |
-| 代码签名 | **未签名**。正式证书无限期推迟，见 [签名与 SAC](docs/known-limitations.md#1-代码签名与-sac) |
-| Windows 11 正式版（23H2 / 24H2）验证 | **未做**，目前只在 Dev 通道机器上测过 |
-| SAC（智能应用控制）强制模式 | 会拦截未签名程序，属**预期行为**，不阻塞发版；用户可关闭 SAC |
-| 杀软送测（Defender / 火绒 / 360） | **未做** |
-| 设置页（白名单管理、保留期、自启开关、暂停/恢复） | 可用，全部走本机 HTTP 接口（带 token） |
+| 字数统计 | 今日 / 昨日 / 累计，按应用拆分 |
+| 历史视图 | 今日 / 近 7 天 / 近 30 天 / 全部；点应用可看每天趋势 |
+| 趋势图 | 数据点 ≤ 16 天用柱状图，> 16 天自动转折线；悬停显示「某月某日：N 字」 |
+| 外观 | 跟随系统浅色 / 深色，切换即时生效；窗口位置与大小记忆（会校验是否在当前屏幕内） |
+| 白名单 | 默认 Chrome / Edge / 记事本 / Word，托盘菜单可添加当前应用 |
+| 设置页 | 白名单管理、数据保留期、开机自启、暂停 / 恢复，全部走本机 HTTP 接口（带 token） |
+| 密码框排除 | Chrome / Edge 可识别键盘禁用状态并跳过；Word 密码框收不到事件 |
+| 部署 | 静默安装、自检、卸载脚本，支持开机自启（普通权限或计划任务） |
+
+界面为原生 Win32 + GDI+ 绘制，已适配 Per-Monitor V2 高 DPI。
 
 ---
 
@@ -59,26 +58,67 @@
 ## 已知限制
 
 1. **只支持 64 位宿主进程**。32 位程序打字不计，这是加载方式的硬约束。
-2. **加载器权限必须 ≥ 宿主**。用管理员权限跑的 Word / Chrome 不会被统计，除非加载器也以管理员启动（`install.ps1 -AutoStartElevated`）。
-3. **单用户单会话**。两个账号同时登录会各起一个聚合进程、共用一份数据库，可能重复计数。
-4. **粘贴不计入打字量**。只统计输入法上屏与键盘直通；粘贴单独记为 `bulk`，可以在接口里看到，但不进主数字。
-5. **只统计白名单里的程序**。默认 4 个，可在 `config.ini` 增删，或用托盘菜单添加当前应用。
-6. **未签名**。首次运行会触发 SmartScreen 提示；SAC 强制模式下会被直接拦截，处理办法见下一节。
-7. **DLL 会驻留在宿主进程里**，直到宿主退出。正常 `--stop` 会让它随钩子卸载，加载器被强杀时才会残留。
+2. **粘贴不计入打字量**。只统计输入法上屏与键盘直通；粘贴单独记为 `bulk`，接口里能看到，但不进主数字。单字符粘贴在事件层无法与按键区分，会算 1 字。
+3. **依赖输入法行为**。目前只对微软拼音做过逐字对账；换输入法（尤其是五笔、双拼、第三方输入法）后组合时序可能不同，需要重新核对。
+4. **加载器权限必须 ≥ 宿主**。用管理员权限跑的 Word / Chrome 不会被统计，除非加载器也以管理员启动（`install.ps1 -AutoStartElevated`）。
+5. **单用户单会话**。两个账号同时登录会各起一个聚合进程、共用一份数据库，可能重复计数。
+6. **只统计白名单里的程序**。默认 4 个，可在 `config.ini` 增删，或用托盘菜单添加当前应用。
+7. **未签名**。首次运行会触发 SmartScreen 提示；SAC 强制模式下会被直接拦截，处理办法见下一节。
+8. **DLL 会驻留在宿主进程里**，直到宿主退出。正常 `--stop` 会让它随钩子卸载，加载器被强杀时才会残留。
+9. **正式版 Windows 11 验证未完成**。目前只在 22624.1680（Insider Beta）上测过，23H2 / 24H2 正式版待补。
 
 完整清单（含证据边界与验证覆盖）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
 
 ---
 
-## 代码签名与 SAC
+## 未签名与 SAC
 
-本工具**未签名**，Windows 11 开启 SAC（智能应用控制）强制模式的用户会被拦截。如遇拦截，可暂时将 SAC 切到评估模式或关闭。统计功能不依赖签名，关闭 SAC 后可正常使用。
+本工具**未签名**。四个二进制（Loader / Server / UI / Core.dll）都没有 Authenticode 签名，可以用 `Get-AuthenticodeSignature` 验证，结果是 `NotSigned`。
 
-关闭路径：`Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭`。
+**Windows 11 SAC（智能应用控制）强制模式会拦截未签名程序**，这是 SAC 的设计行为，不是本工具的缺陷。如遇拦截：
 
-> 两点补充：SAC 的「评估模式」不拦截任何程序，但它只在全新安装的 Windows 11 上自动经历一次，不是可以手动进入的开关；一旦转为「开启」或「关闭」，旧版本 Windows 无法退回评估模式，只能重置或重装。较新的 24H2（26100.8116 及以上）已支持在安全中心直接重新开启。
+```
+Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭
+```
 
-正式证书的采购无限期推迟，触发条件（用户量达数百 / SAC 拦截反馈出现 / 计划上 Microsoft Store）以及测试证书的定位，都记在 [`docs/known-limitations.md`](docs/known-limitations.md)。
+关闭后统计功能完全正常——计数、入库、界面都不依赖签名。
+
+有三点必须提前知道，避免以为可以随时切回来：
+
+1. SAC 的「评估模式」不拦截任何程序，但它只在全新安装的 Windows 11 上自动经历一次，**不是可以手动进入的开关**；
+2. 一旦 SAC 从评估转为「开启」或被手动「关闭」，**旧版本 Windows 无法退回评估模式**，要恢复只能重置或重装；
+3. 较新的 **24H2（26100.8116 及以上）** 已支持在安全中心直接重新开启，不受第 2 条限制。
+
+SAC 没有针对单个应用的放行例外，所以「关掉」是唯一可行的用户侧操作。SmartScreen 的「更多信息 → 仍要运行」只适用于普通拦截，绕不过 SAC。
+
+正式证书采购无限期推迟，触发条件与测试证书的定位见 [`docs/known-limitations.md`](docs/known-limitations.md#1-代码签名与-sac)。
+
+---
+
+## 安装
+
+从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.4.0-win64.zip`，解压后执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
+```
+
+- `-AutoStart` 开机自启（当前用户，普通权限）；不想要可以去掉
+- 管理员程序也要统计：用管理员 PowerShell 执行 `install.ps1 -AutoStartElevated`
+- 自定义目录：加 `-InstallDir "D:\Apps\TypeStat"`
+- 安装完会自动自检，托盘出现图标即成功
+
+升级：停掉旧实例后重跑同一个 `install.ps1`。若提示文件被占用，先关闭 Chrome / Word 等宿主再装。
+
+## 卸载
+
+```powershell
+powershell -ExecutionPolicy Bypass -File uninstall.ps1
+```
+
+默认保留 `C:\ProgramData\TypeStat` 下的统计数据；连数据一起删加 `-PurgeData`。
+
+详细步骤、自检项与升级说明见 [`docs/09-部署到新机器.md`](docs/09-部署到新机器.md)。
 
 ---
 
@@ -87,22 +127,13 @@
 交叉编译到 `x86_64-windows-gnu`，不需要 Windows 机器：
 
 ```bash
-pip3 install ziglang          # 提供 zig 18
+pip3 install ziglang          # 提供 zig
 ./src/build.sh                # 产物在 dist/
+deploy/package.sh             # 生成 dist/TypeStat-<ver>-win64.zip
 ```
 
 五个步骤：SQLite amalgamation → 核心 DLL → 加载器 → 聚合服务 → 统计界面。
-
-## 部署
-
-内测包在 [Releases](https://github.com/TonyV2Intl/TypeStat/releases)（当前 `v0.3.0`，pre-release，未签名）。
-
-```powershell
-# 在 Windows 上解压发布包后
-powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
-```
-
-详细步骤、自检项、升级与卸载见 [`docs/09-部署到新机器.md`](docs/09-部署到新机器.md)。
+`package.sh` 会检查 4 个二进制的 PE 安全目录，带任何 Authenticode 签名（包括测试证书）都会拒绝打包。
 
 ---
 
