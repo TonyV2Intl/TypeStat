@@ -10,7 +10,8 @@
 //
 // 高 DPI：进程声明 Per-Monitor V2；布局全部用「逻辑像素」写，绘制入口统一乘 g_scale，
 //         WM_DPICHANGED 时重建字体并重排。
-// 主题：颜色集中在 Theme 结构里，Light/Dark 两套都已定义，当前固定用 Light。
+// 主题：颜色集中在 Theme 结构里，Light/Dark 两套都定义。跟随系统 AppsUseLightTheme，
+// 收到 WM_SETTINGCHANGE(ImmersiveColorSet) 实时切换，无需重启；标题栏用 DWM 深色属性同步。
 #define __USE_MINGW_ANSI_STDIO 1
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>    // PortAlive 裸 socket（必须在 windows.h 之前）
@@ -87,6 +88,55 @@ static const Theme kLight = {
 
 static const Theme* g_theme = &kLight;
 
+// 读系统主题：AppsUseLightTheme=0 表示深色。键缺失（如 Server Core）按浅色处理。
+static bool ReadSysDark() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    DWORD v = 1, sz = sizeof(v);
+    RegQueryValueExW(k, L"AppsUseLightTheme", nullptr, nullptr, (BYTE*)&v, &sz);
+    RegCloseKey(k);
+    return v == 0;
+}
+
+// 应用主题：先切客户区配色指针，再把 DWM 标题栏切到一致的模式。
+// TYPESTAT_UI_THEME=dark|light 可强制覆盖（测试钩子），优先于注册表。
+// 返回值：主题是否发生了变化（调用方据此决定要不要重绘）。
+static bool ApplyTheme(HWND h) {
+    int forced = -1;
+    wchar_t b[8] = {0};
+    if (GetEnvironmentVariableW(L"TYPESTAT_UI_THEME", b, 8) > 0) {
+        if (_wcsicmp(b, L"dark") == 0) forced = 1;
+        else if (_wcsicmp(b, L"light") == 0) forced = 0;
+    }
+    bool dark = (forced >= 0) ? (forced == 1) : ReadSysDark();
+    const Theme* want = dark ? &kDark : &kLight;
+    bool changed = (want != g_theme);
+    g_theme = want;
+
+    // 深色标题栏：DWMWA_USE_IMMERSIVE_DARK_MODE（老版本常量是 19，Win11 为 20）。
+    // dwmapi 动态加载，不引入新的链接依赖。
+    if (h) {
+        typedef HRESULT (WINAPI *DwmSetFn)(HWND, DWORD, const void*, DWORD);
+        static DwmSetFn fn = nullptr;
+        if (!fn) {
+            HMODULE dm = GetModuleHandleW(L"dwmapi.dll");
+            fn = dm ? (DwmSetFn)(void*)GetProcAddress(dm, "DwmSetWindowAttribute") : nullptr;
+        }
+        if (fn) {
+            BOOL on = dark ? TRUE : FALSE;
+            if (fn(h, 20, &on, sizeof(on)) != S_OK)
+                fn(h, 19, &on, sizeof(on));
+            // 非客户区不会自己重画，动一下 frame 让标题栏立即生效
+            SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                         SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+    return changed;
+}
+
 // ---------- 数据 ----------
 struct AppRow { std::wstring app; std::wstring full; long long chars = 0; long long bulk = 0; };
 struct DayRow { std::wstring day; long long chars = 0; };
@@ -98,8 +148,7 @@ struct Summary {
     std::vector<DayRow> days;
 };
 
-// 时间范围（统计页顶部 Tab），与 /api/summary?range= 一一对应
-static const wchar_t* kRangeApi[4]  = {L"today", L"7d", L"30d", L"all"};
+// 时间范围（统计页顶部 Tab）；API 参数由 LoadData 的 kRangeApi 等价表给出
 static const wchar_t* kRangeName[4] = {L"今日", L"近 7 天", L"近 30 天", L"全部"};
 
 static struct {
@@ -111,6 +160,14 @@ static struct {
     wchar_t     err[128] = {0};
     int         retention = 365;
 } g_data;
+
+// ---------- 图表悬停 ----------
+// DrawTrend 每帧把自己的绘图区与数据源登记在这里；WndProc 的 WM_MOUSEMOVE
+// 据此反算悬停的天。只在悬停天变化时重绘，鼠标微动不产生任何绘制。
+static bool           g_trackLeave = false;  // TrackMouseEvent 是否已注册
+static int            g_hoverDay   = -1;     // 悬停的天（DrawTrend 的 days 下标）
+static const Summary* g_plotSum    = nullptr; // 当前可见趋势图的数据源（指向 static 存储）
+static RectF          g_plotRect;            // 绘图区（逻辑坐标）
 
 // ---------- 设置页 ----------
 struct SettingsState {
@@ -536,24 +593,71 @@ static bool ValidExe(const std::wstring& s) {
 
 static void SetErr(const std::wstring& e) { g_set.err = e; g_set.errTick = GetTickCount64(); }
 
-// 临时诊断日志：定位详情页"加载中"卡死问题，随下个版本移除
-static void DbgUi(const char* fmt, ...) {
-    FILE* f = nullptr;
-    wchar_t dir[MAX_PATH];
-    if (!TsDataDir(dir, MAX_PATH)) return;
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, MAX_PATH, L"%s\\ui_debug.log", dir);
-    if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list ap; va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fprintf(f, "\n");
-    fclose(f);
+// ---------- 窗口位置记忆 ----------
+// 存 HKCU\Software\TypeStat\UI（UI 本地偏好；config.ini 的唯一写者是 Server，UI 不碰）。
+// 保存的是窗口外框（GetWindowRect 的物理像素），恢复前必须校验：
+// 拔掉副屏或改分辨率后原坐标可能落在任何屏幕之外，直接恢复会让窗口"消失"。
+static void SaveWinPos(HWND h) {
+    RECT r;
+    if (!h || !GetWindowRect(h, &r)) return;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, nullptr,
+                        0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    DWORD v[4] = { (DWORD)r.left, (DWORD)r.top,
+                   (DWORD)(r.right - r.left), (DWORD)(r.bottom - r.top) };
+    static const wchar_t* names[4] = { L"WinX", L"WinY", L"WinW", L"WinH" };
+    for (int i = 0; i < 4; ++i)
+        RegSetValueExW(k, names[i], 0, REG_DWORD, (const BYTE*)&v[i], sizeof(DWORD));
+    RegCloseKey(k);
+}
+
+static bool LoadWinPos(RECT& out) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    DWORD v[4] = { 0, 0, 0, 0 }, sz = sizeof(DWORD);
+    static const wchar_t* names[4] = { L"WinX", L"WinY", L"WinW", L"WinH" };
+    bool ok = true;
+    for (int i = 0; i < 4; ++i)
+        if (RegQueryValueExW(k, names[i], nullptr, nullptr, (BYTE*)&v[i], &sz)
+                != ERROR_SUCCESS || sz != sizeof(DWORD)) ok = false;
+    RegCloseKey(k);
+    if (!ok) return false;
+    out.left   = (LONG)v[0];
+    out.top    = (LONG)v[1];
+    out.right  = out.left + (LONG)v[2];
+    out.bottom = out.top + (LONG)v[3];
+    // 明显坏值（未保存过/被写坏）直接回退默认布局
+    if (v[2] < 400 || v[3] < 300 || v[2] > 20000 || v[3] > 20000) return false;
+    return true;
+}
+
+// 校验并钳位：窗口必须落在某个显示器的工作区内（标题栏可见、不超屏）。
+// 完全在屏幕外 → 返回 false，调用方回退默认居中布局。
+static bool ClampWinRect(RECT& r) {
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    if (!mon) return false;
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    int waW = mi.rcWork.right - mi.rcWork.left;
+    int waH = mi.rcWork.bottom - mi.rcWork.top;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w > waW) w = waW;
+    if (h > waH) h = waH;
+    LONG lx = r.left, ly = r.top;
+    if (lx < mi.rcWork.left) lx = mi.rcWork.left;
+    if (lx > mi.rcWork.right - w) lx = mi.rcWork.right - w;
+    if (ly < mi.rcWork.top) ly = mi.rcWork.top;
+    if (ly > mi.rcWork.bottom - h) ly = mi.rcWork.bottom - h;
+    r.left = lx; r.top = ly;
+    r.right = lx + w;
+    r.bottom = ly + h;
+    return true;
 }
 
 static void DoAction(int id) {
+    g_hoverDay = -1;    // 任何交互都换屏，悬停态不留到新视图
     if (id == 1) { g_view = 0; return; }
     if (id == 2) { g_view = 1; LoadSettings(); return; }
     if (id == 3) { g_view = 0; return; }          // 详情页：返回统计
@@ -581,7 +685,6 @@ static void DoAction(int id) {
     if (id >= 500) {
         int i = id - 500;
         const Summary& s = SumFor(g_rangeIdx);
-        DbgUi("DoAction row id=%d i=%d apps=%zu rangeIdx=%d", id, i, s.apps.size(), g_rangeIdx);
         if (i >= 0 && i < (int)s.apps.size()) {
             g_detail.disp = s.apps[i].app;
             g_detail.full = s.apps[i].full;
@@ -776,8 +879,7 @@ static void NormalizeWeek(Summary& w) {
 
 // ---------- 应用详情页：取数 ----------
 static bool FetchApp(int port, const std::string& token, AppDetail& d) {
-    DbgUi("FetchApp enter full=%ls rangeIdx=%d port=%d", d.full.c_str(), d.rangeIdx, port);
-    if (d.full.empty()) { DbgUi("FetchApp early-return: full empty"); return false; }
+    if (d.full.empty()) return false;
     static const wchar_t* kR[3] = {L"7d", L"30d", L"all"};
     // full 是数据库进程名（[a-z0-9._-]），URL 安全，无需编码
     std::wstring path = std::wstring(L"/api/app?name=") + d.full +
@@ -786,7 +888,6 @@ static bool FetchApp(int port, const std::string& token, AppDetail& d) {
     d.loading = true;
     bool netOk = HttpGet(port, path.c_str(), body);
     d.loading = false;
-    DbgUi("FetchApp http netOk=%d body=%zu", (int)netOk, body.size());
     if (!netOk) { d.ok = false; d.err = L"请求失败：服务无响应"; return false; }
     JVal v;
     if (!ParseJson(body, v)) { d.ok = false; d.err = L"响应解析失败"; return false; }
@@ -794,16 +895,14 @@ static bool FetchApp(int port, const std::string& token, AppDetail& d) {
     if (!d.sum.ok) {
         const JVal* e = v.get("error");
         d.err = e ? e->asW() : L"加载失败";
-        DbgUi("FetchApp sum not ok err=%ls body=%.*s", d.err.c_str(), (int)body.size(), body.c_str());
         return false;
     }
     // 按详情范围补齐连续天序列
     if (d.rangeIdx == 0) UiFillDaysBack(d.sum, 7);
     else if (d.rangeIdx == 1) UiFillDaysBack(d.sum, 30);
     else UiFillDaysAll(d.sum);
-    d.ok = true;                     // 修复：成功时置 ok，此前只有 sum.ok 被置位，界面永远停在"加载中…"
+    d.ok = true;                     // 成功时置 ok；此前只有 sum.ok 被置位，界面停在"加载中…"
     d.err.clear();
-    DbgUi("FetchApp OK days=%zu chars=%lld", d.sum.days.size(), d.sum.chars);
     return true;
 }
 
@@ -934,6 +1033,15 @@ static std::vector<Hit> g_hits;
 
 static void HitAdd(const RectF& r, int id) { g_hits.push_back({r, id}); }
 
+// 空态占位：主提示 + 副提示，垂直居中，统一弱化色
+static void EmptyState(Graphics& g, const RectF& r, const wchar_t* main,
+                       const wchar_t* sub = nullptr) {
+    float cy = r.Y + r.Height * 0.5f;
+    Txt(g, main, RectF(r.X, cy - 24.f, r.Width, 26.f), g_fRow, g_theme->textMuted, AL_CENTER);
+    if (sub && *sub)
+        Txt(g, sub, RectF(r.X, cy + 6.f, r.Width, 18.f), g_fAxis, g_theme->textMuted, AL_CENTER);
+}
+
 static int HitTest(float x, float y) {
     for (const auto& h : g_hits) {
         if (x >= h.r.X && x <= h.r.X + h.r.Width &&
@@ -1031,8 +1139,8 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
         HitAdd(rb, 100 + (int)i);
     }
     if (g_set.wl.empty()) {
-        Txt(g, L"名单为空：所有应用都不统计", RectF(c4.X + 18.f, listTop, colW * 2.f, 26.f),
-            g_fRow, g_theme->textMuted);
+        EmptyState(g, RectF(c4.X + 18.f, listTop, colW * 2.f, listBottom - listTop),
+                   L"名单为空：所有应用都不统计", L"在下方输入进程名，例如 idea64.exe");
     }
 
     RectF eb(c4.X + 18.f, c4.Y + c4.Height - 44.f, c4.Width - 36.f - 100.f, 30.f);
@@ -1081,12 +1189,14 @@ static void DrawApps(Graphics& g, float x, float y, float w, float h) {
     float bottom = y + h;
 
     if (!g_data.serverUp) {
-        Txt(g, L"统计服务未运行", RectF(x, ry + 8.f, w, 24.f), g_fRow, g_theme->textMuted);
+        EmptyState(g, RectF(x, ry, w, bottom - ry),
+                   L"统计服务未运行", L"启动 TypeStatLoader 后会自动连接");
         return;
     }
     if (s.apps.empty()) {
-        Txt(g, g_rangeIdx == 0 ? L"今天还没有输入记录" : L"这个范围还没有输入记录",
-            RectF(x, ry + 8.f, w, 24.f), g_fRow, g_theme->textMuted);
+        EmptyState(g, RectF(x, ry, w, bottom - ry),
+                   g_rangeIdx == 0 ? L"今天还没有打字记录" : L"这个范围还没有打字记录",
+                   L"打字后，应用排行会出现在这里");
         return;
     }
 
@@ -1162,19 +1272,30 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
     float plotH = h - 28.f - labelH;
     if (plotH < 40.f) plotH = 40.f;
 
+    // 空态：清掉悬停登记，避免命中已消失的图
     if (!g_data.serverUp || !s.ok || s.days.empty()) {
-        Txt(g, g_data.serverUp ? L"暂无数据" : L"—",
-            RectF(x, top, w, plotH), g_fSub, g_theme->textMuted, AL_CENTER);
+        g_plotSum = nullptr;
+        g_hoverDay = -1;
+        EmptyState(g, RectF(x, top, w, plotH),
+                   g_data.serverUp ? L"暂无历史数据" : L"统计服务未运行",
+                   g_data.serverUp ? L"等数据积累后，这里会画出每日趋势" : nullptr);
         return;
     }
 
     long long maxV = 0;
     for (const auto& d : s.days) if (d.chars > maxV) maxV = d.chars;
     if (maxV <= 0) {
-        Txt(g, L"这个范围还没有记录", RectF(x, top, w, plotH), g_fSub,
-            g_theme->textMuted, AL_CENTER);
+        g_plotSum = nullptr;
+        g_hoverDay = -1;
+        EmptyState(g, RectF(x, top, w, plotH),
+                   L"这个范围还没有打字记录", L"切换到更大的时间范围看看");
         return;
     }
+
+    // 登记绘图区与数据源（都指向 static 存储，WM_MOUSEMOVE 反算悬停天用）
+    g_plotSum = &s;
+    g_plotRect = RectF(x, top, w, plotH);
+    if (g_hoverDay >= (int)s.days.size()) g_hoverDay = -1;
 
     // 上界留 15% 余量；步长按 1/2/2.5/5/10 × 10^n 取，再把上界抬到步长的整数倍。
     // 直接"取下一个 1/2/5"会把 21 画成 50 的满量程，柱子只有四成高，观感很差。
@@ -1199,6 +1320,9 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
         return (day.size() >= 10) ? day.substr(5) : day;
     };
 
+    PointF hoverPt;      // 悬停锚点（柱顶中心 / 折线数据点），tooltip 画在它上方
+    bool   hasHover = false;
+
     if (n <= 16) {
         // ---- 柱状：点少时最直观；宽度随点数收缩，日期标签按最小间距抽稀 ----
         float slot = w / (float)n;
@@ -1216,6 +1340,17 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
             if (bh > 0.5f)
                 FillRound(g, RectF(cx - bw * 0.5f, top + plotH - bh, bw, bh), 2.f,
                           g_theme->accent);
+
+            // 悬停高亮：柱顶加一圈主文字色描边，同时强制显示数值
+            if ((int)i == g_hoverDay && bh > 0.5f) {
+                StrokeRound(g, RectF(cx - bw * 0.5f - 1.5f, top + plotH - bh - 1.5f,
+                                     bw + 3.f, bh + 1.5f), 3.f, g_theme->textPri, 1.6f);
+                Txt(g, Compact(d.chars).c_str(),
+                    RectF(cx - slot * 0.5f, top + plotH - bh - 16.f, slot, 14.f),
+                    g_fAxis, g_theme->textPri, AL_CENTER);
+                hoverPt = PointF(cx, top + plotH - bh);
+                hasHover = true;
+            }
 
             // 值标签只在柱宽放得下时出现（7 天视图必有，15 天视图按空间取舍）
             if (slot >= 30.f && d.chars > 0)
@@ -1259,6 +1394,18 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
                 g_fAxis, g_theme->textSec, AL_CENTER);
         }
 
+        // 悬停高亮：数据点画成空心圆（accent 外圈 + 底色内芯），在整条折线里跳出来
+        if (g_hoverDay >= 0 && g_hoverDay < (int)n) {
+            const PointF& hp = pts[g_hoverDay];
+            float ro = S(5.5f), ri = S(3.2f);
+            SolidBrush ring(g_theme->accent);
+            g.FillEllipse(&ring, hp.X - ro, hp.Y - ro, ro * 2.f, ro * 2.f);
+            SolidBrush inner(g_theme->card);
+            g.FillEllipse(&inner, hp.X - ri, hp.Y - ri, ri * 2.f, ri * 2.f);
+            hoverPt = hp;
+            hasHover = true;
+        }
+
         // 日期标签抽稀到最多 6 个
         int labStep = (int)((n + 5) / 6);
         float half = 32.f;
@@ -1271,6 +1418,28 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
                 RectF(lx, top + plotH + 3.f, half * 2.f, labelH),
                 g_fAxis, g_theme->textMuted, AL_CENTER);
         }
+    }
+
+    // 悬停 Tooltip：「12月2日 · 272 字」，卡片底 + 描边，钳位在绘图区内
+    if (hasHover && g_hoverDay >= 0 && g_hoverDay < (int)n) {
+        const std::wstring& day = s.days[g_hoverDay].day;
+        wchar_t tip[48] = L"";
+        if (day.size() >= 10) {
+            swprintf_s(tip, L"%d月%d日 · %lld 字",
+                       _wtoi(day.substr(5, 2).c_str()), _wtoi(day.substr(8, 2).c_str()),
+                       s.days[g_hoverDay].chars);
+        } else {
+            swprintf_s(tip, L"%lld 字", s.days[g_hoverDay].chars);
+        }
+        const float tw = 128.f, thh = 24.f;
+        float tx = hoverPt.X - tw * 0.5f;
+        if (tx < x) tx = x;
+        if (tx + tw > x + w) tx = x + w - tw;
+        float ty = hoverPt.Y - S(30.f);
+        if (ty < top) ty = hoverPt.Y + S(12.f);
+        FillRound(g, RectF(tx, ty, tw, thh), 6.f, g_theme->card);
+        StrokeRound(g, RectF(tx, ty, tw, thh), 6.f, g_theme->cardBorder, 1.f);
+        Txt(g, tip, RectF(tx, ty, tw, thh), g_fAxis, g_theme->textPri, AL_CENTER);
     }
 }
 
@@ -1566,6 +1735,58 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    // 系统主题/颜色变化：重读 AppsUseLightTheme，变了就立即重绘（不重启进程）
+    case WM_SETTINGCHANGE:
+        if (ApplyTheme(h)) InvalidateRect(h, nullptr, FALSE);
+        return 0;
+
+    case WM_MOUSEMOVE: {
+        float x = (float)(short)LOWORD(lp) / g_scale;
+        float y = (float)(short)HIWORD(lp) / g_scale;
+        if (!g_trackLeave) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
+            if (TrackMouseEvent(&tme)) g_trackLeave = true;
+        }
+        // 反算悬停天：只认当前趋势图的绘图区；出了绘图区立刻清掉。
+        // 只在天索引变化时失效重绘——柱内/点间微动不触发任何绘制。
+        int want = -1;
+        bool inside = (x >= g_plotRect.X && x <= g_plotRect.X + g_plotRect.Width &&
+                       y >= g_plotRect.Y - 6.f && y <= g_plotRect.Y + g_plotRect.Height + 6.f);
+        if (g_plotSum && !g_plotSum->days.empty() && inside) {
+            const size_t n = g_plotSum->days.size();
+            if (n <= 16) {
+                float slot = g_plotRect.Width / (float)n;
+                int idx = (int)((x - g_plotRect.X) / slot);
+                if (idx < 0) idx = 0;
+                if (idx >= (int)n) idx = (int)n - 1;
+                want = idx;
+            } else {
+                float best = 1e9f;
+                for (size_t i = 0; i < n; ++i) {
+                    float px = (n == 1) ? g_plotRect.X + g_plotRect.Width * 0.5f
+                             : g_plotRect.X + g_plotRect.Width * (float)i / (float)(n - 1);
+                    float d = fabsf(px - x);
+                    if (d < best) { best = d; want = (int)i; }
+                }
+                float half = (n > 1) ? (g_plotRect.Width / (float)(n - 1)) * 0.5f
+                                     : g_plotRect.Width * 0.5f;
+                if (best > half) want = -1;   // 离最近的数据点太远，不算悬停
+            }
+        }
+        if (want != g_hoverDay) { g_hoverDay = want; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        g_trackLeave = false;
+        if (g_hoverDay != -1) { g_hoverDay = -1; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+
+    // 拖动/缩放结束：立即记忆位置（用户可能随后直接关机）
+    case WM_EXITSIZEMOVE:
+        SaveWinPos(h);
+        return 0;
+
     case WM_LBUTTONDOWN: {
         float x = (float)(short)LOWORD(lp) / g_scale;
         float y = (float)(short)HIWORD(lp) / g_scale;
@@ -1608,10 +1829,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_CLOSE:
+        SaveWinPos(h);            // 关窗前最后存一次（点 × 关闭不经过 EXITSIZEMOVE）
         DestroyWindow(h);
         return 0;
 
     case WM_DESTROY:
+        SaveWinPos(h);
         KillTimer(h, 1);
         PostQuitMessage(0);
         return 0;
@@ -1666,11 +1889,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     RECT wa = {0, 0, 1024, 768};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int cw = 980, ch = 660;
+    bool envWH = false;   // 测试钩子强制尺寸时跳过位置恢复，避免互相干扰
     {
         // 测试钩子：TYPESTAT_UI_W/H 覆盖初始客户区（逻辑像素），用于在 1024×768 上验证 150% 排版
         wchar_t b[16];
-        if (GetEnvironmentVariableW(L"TYPESTAT_UI_W", b, 16) > 0) { int v = _wtoi(b); if (v >= 640) cw = v; }
-        if (GetEnvironmentVariableW(L"TYPESTAT_UI_H", b, 16) > 0) { int v = _wtoi(b); if (v >= 420) ch = v; }
+        if (GetEnvironmentVariableW(L"TYPESTAT_UI_W", b, 16) > 0) { int v = _wtoi(b); if (v >= 640) { cw = v; envWH = true; } }
+        if (GetEnvironmentVariableW(L"TYPESTAT_UI_H", b, 16) > 0) { int v = _wtoi(b); if (v >= 420) { ch = v; envWH = true; } }
     }
     RECT probe = {0, 0, cw, ch};
     AdjustWindowRectEx(&probe, WS_OVERLAPPEDWINDOW, FALSE, 0);
@@ -1692,10 +1916,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     if (wx < wa.left) wx = wa.left;
     if (wy < wa.top) wy = wa.top;
 
+    // 窗口位置记忆：恢复上次外框 (x,y,w,h)。ClampWinRect 校验失败（拔副屏、
+    // 改分辨率后原坐标落在屏幕外）就保持默认居中，宁可回到起点也不丢窗口。
+    RECT saved;
+    if (!envWH && LoadWinPos(saved) && ClampWinRect(saved)) {
+        wx = saved.left;  wy = saved.top;
+        ww = saved.right - saved.left;
+        wh = saved.bottom - saved.top;
+    }
+
     HWND h = CreateWindowExW(0, kClass, L"TypeStat 打字统计", WS_OVERLAPPEDWINDOW,
                              wx, wy, ww, wh,
                              nullptr, nullptr, inst, nullptr);
     if (!h) { GdiplusShutdown(gdip); return 1; }
+    ApplyTheme(h);            // 客户区配色 + DWM 深色标题栏（跟随系统当前主题）
 
     ShowWindow(h, show);
     UpdateWindow(h);

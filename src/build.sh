@@ -32,6 +32,6 @@ $ZIG c++ "${CXXFLAGS[@]}" -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/
 
 echo "[5/5] TypeStatUI.exe"
 $ZIG c++ "${CXXFLAGS[@]}" -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp \
-  -lgdiplus -lgdi32 -lwinhttp -lws2_32 -luser32 -lkernel32 -lole32
+  -lgdiplus -lgdi32 -lwinhttp -lws2_32 -ladvapi32 -luser32 -lkernel32 -lole32
 
 ls -l "$OUT"
