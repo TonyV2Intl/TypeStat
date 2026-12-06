@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 3. **Program Files 安装需提权**：无写权限时更新会回滚，改用 `install.ps1` 手动升级。
 4. **旧 DLL 留在宿主内**：磁盘已是新版，但已打开的 Chrome / Word 继续用旧代码，重启宿主后生效。
 
-其余限制（仅 64 位宿主、粘贴不计、依赖 IME 行为、加载器权限须 ≥ 宿主、单用户单会话、杀软未送测、正式版 Win11 未验证）详见 [`docs/known-limitations.md`](known-limitations.md)。
+其余限制（仅 64 位宿主、粘贴不计、依赖 IME 行为、加载器权限须 ≥ 宿主、单用户单会话、杀软未送测、正式版 Win11 未验证）详见 [`docs/known-limitations.md`](https://github.com/TonyV2Intl/TypeStat/blob/main/docs/known-limitations.md)。
 
 ## 包内容
 
