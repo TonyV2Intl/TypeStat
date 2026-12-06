@@ -168,6 +168,7 @@ struct SettingsState {
     bool paused = false;
     bool autostart = false;
     int  retention = 365;
+    std::wstring newapp = L"notify";   // auto / notify / off
     std::wstring mode;
     std::vector<std::wstring> wl;
     std::wstring err;
@@ -178,6 +179,10 @@ static int          g_view = 0;        // 0=统计 1=设置 2=应用详情
 static int          g_rangeIdx = 0;    // 统计页时间范围（kRangeApi 下标）
 static std::wstring g_edit;            // 添加白名单的输入框
 static bool         g_editFocus = false;
+static std::wstring g_retEdit;         // 自定义保留天数的输入框
+static bool         g_retEditFocus = false;
+static float        g_setScroll = 0.f; // 设置页滚动偏移
+static float        g_setMaxScroll = 0.f;
 
 // ---------- 应用详情页 ----------
 struct AppDetail {
@@ -537,6 +542,8 @@ static void FillSettings(const JVal& root) {
         const JVal* m = a->get("mode");
         if (m) g_set.mode = m->asW();
     }
+    const JVal* na = root.get("newapp");
+    if (na && na->t == JVal::STR) g_set.newapp = na->asW();
     const JVal* wl = root.get("whitelist");
     if (wl && wl->t == JVal::ARR) {
         for (const auto& e : wl->arr) {
@@ -652,9 +659,9 @@ static bool ClampWinRect(RECT& r) {
 static void DoAction(int id) {
     g_hoverDay = -1;    // 任何交互都换屏，悬停态不留到新视图
     if (id == 1) { g_view = 0; return; }
-    if (id == 2) { g_view = 1; LoadSettings(); return; }
+    if (id == 2) { g_view = 1; g_setScroll = 0.f; LoadSettings(); return; }
     if (id == 3) { g_view = 0; return; }          // 详情页：返回统计
-    if (id == 41) { g_editFocus = true; return; }
+    if (id == 41) { g_editFocus = true; g_retEditFocus = false; return; }
 
     // 统计页时间范围 Tab（今日 / 7 天 / 30 天 / 全部）
     if (id >= 5 && id <= 8) {
@@ -701,6 +708,26 @@ static void DoAction(int id) {
         char j[48];
         sprintf_s(j, "{\"days\":%d}", kDays[id - 20]);
         ok = PostSetting(L"/api/settings/retention", j, err);
+    } else if (id == 24) {
+        g_retEdit.clear();          // 留空并显示占位提示，避免在旧值后面追加
+        g_retEditFocus = true;
+        g_editFocus = false;
+        return;
+    } else if (id == 25) {
+        int days = _wtoi(g_retEdit.c_str());
+        if (days < 30 || days > 3650) { SetErr(L"保留天数需在 30 到 3650 之间"); return; }
+        char j[48];
+        sprintf_s(j, "{\"days\":%d}", days);
+        ok = PostSetting(L"/api/settings/retention", j, err);
+        if (ok) { g_retEditFocus = false; g_retEdit.clear(); }
+    } else if (id == 26) {
+        g_retEditFocus = false;
+        g_retEdit.clear();
+        return;
+    } else if (id >= 50 && id <= 52) {
+        static const char* kNA[3] = {"auto", "notify", "off"};
+        std::string j = std::string("{\"mode\":\"") + kNA[id - 50] + "\"}";
+        ok = PostSetting(L"/api/settings/newapp", j, err);
     } else if (id == 30) {
         ok = PostSetting(L"/api/settings/autostart",
                          g_set.autostart ? "{\"enabled\":false}" : "{\"enabled\":true}", err);
@@ -1065,56 +1092,119 @@ static void SettingsCard(Graphics& g, const RectF& c) {
 }
 
 static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) {
-    const float statusH = 34.f;
-    const float rowH = 84.f, gap = 12.f;
-    float y = top;
+    const float statusH = 34.f, gap = 12.f;
+    const float hA = 72.f, hC = 84.f;
+    const float avail  = vh - statusH - 14.f - top;
+    const float fixed  = (hA + gap) * 2.f + hC + gap;
+    float wlH = avail - fixed;
+    if (wlH < 240.f) wlH = 240.f;              // 名单至少要能显示几行
+    const float contentH = fixed + wlH;
+
+    g_setMaxScroll = contentH > avail ? contentH - avail : 0.f;
+    if (g_setScroll > g_setMaxScroll) g_setScroll = g_setMaxScroll;
+    if (g_setScroll < 0.f) g_setScroll = 0.f;
+
+    g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, avail + 4.f));
+    float y = top - g_setScroll;
 
     // 1) 统计开关
-    RectF c1(pad, y, w, rowH);
+    RectF c1(pad, y, w, hA);
     SettingsCard(g, c1);
     CardHead(g, c1, L"统计开关",
              g_set.paused ? L"已暂停：不再记录新按键，已有数据不变" : L"正在统计：只记字符数，不记内容");
-    RectF bp(c1.X + c1.Width - 18.f - 100.f, c1.Y + (rowH - 34.f) * 0.5f, 100.f, 34.f);
+    RectF bp(c1.X + c1.Width - 18.f - 100.f, c1.Y + (hA - 32.f) * 0.5f, 100.f, 32.f);
     DrawBtn(g, bp, g_set.paused ? L"恢复统计" : L"暂停统计", g_set.paused);
     HitAdd(bp, 10);
-    y += rowH + gap;
+    y += hA + gap;
 
-    // 2) 保留期
-    RectF c2(pad, y, w, rowH);
+    // 2) 数据保留期：预设 + 自定义
+    RectF c2(pad, y, w, hA);
     SettingsCard(g, c2);
-    wchar_t sub2[96];
-    swprintf_s(sub2, L"超过保留期的按天明细会自动清理，当前 %d 天", g_set.retention);
-    CardHead(g, c2, L"数据保留期", sub2);
-    static const int kDays[4] = {90, 180, 365, 730};
-    const float bw = 70.f, bgap = 8.f;
-    float bx = c2.X + c2.Width - 18.f - (bw * 4.f + bgap * 3.f);
-    for (int i = 0; i < 4; ++i) {
-        RectF b(bx + i * (bw + bgap), c2.Y + (rowH - 32.f) * 0.5f, bw, 32.f);
-        wchar_t lab[16];
-        swprintf_s(lab, L"%d 天", kDays[i]);
-        DrawBtn(g, b, lab, g_set.retention == kDays[i]);
-        HitAdd(b, 20 + i);
+    Txt(g, L"数据保留期", RectF(c2.X + 18.f, c2.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+    {
+        wchar_t sub2[96];
+        swprintf_s(sub2, L"超期明细自动清理，当前 %d 天", g_set.retention);
+        Txt(g, sub2, RectF(c2.X + 18.f, c2.Y + 38.f, c2.Width - 400.f, 18.f), g_fSub, g_theme->textMuted);
     }
-    y += rowH + gap;
 
-    // 3) 开机自启
-    RectF c3(pad, y, w, rowH);
-    SettingsCard(g, c3);
-    const wchar_t* modeDesc = L"未开启：需要手动启动或重新运行安装脚本";
-    if (g_set.mode == L"task") modeDesc = L"已通过计划任务在登录时启动（管理员权限）";
-    else if (g_set.mode == L"run") modeDesc = L"已注册当前用户登录时自启";
-    CardHead(g, c3, L"开机自启", modeDesc);
-    RectF ba(c3.X + c3.Width - 18.f - 100.f, c3.Y + (rowH - 34.f) * 0.5f, 100.f, 34.f);
-    DrawBtn(g, ba, g_set.autostart ? L"已开启" : L"已关闭", g_set.autostart);
+    static const int kDays[4] = {90, 180, 365, 730};
+    const float by = c2.Y + (hA - 30.f) * 0.5f;
+    if (g_retEditFocus) {
+        const float bw = 56.f, eg = 8.f;
+        float rx = c2.X + c2.Width - 18.f;
+        RectF cb(rx - bw, by, bw, 30.f);  rx -= bw + eg;
+        RectF sb(rx - bw, by, bw, 30.f);  rx -= bw + eg;
+        RectF eb(rx - 110.f, by, 110.f, 30.f);
+        FillRound(g, eb, 8.f, g_theme->bg);
+        StrokeRound(g, eb, 8.f, g_theme->accent, 1.6f);
+        if (g_retEdit.empty()) {
+            wchar_t ph[48];
+            swprintf_s(ph, L"当前 %d 天", g_set.retention);
+            Txt(g, ph, RectF(eb.X + 10.f, eb.Y, eb.Width - 16.f, eb.Height),
+                g_fRow, g_theme->textMuted);
+        } else {
+            std::wstring shown = g_retEdit + L"|";
+            Txt(g, shown.c_str(), RectF(eb.X + 10.f, eb.Y, eb.Width - 16.f, eb.Height),
+                g_fRow, g_theme->textPri);
+        }
+        DrawBtn(g, sb, L"保存", true);
+        DrawBtn(g, cb, L"取消", false);
+        HitAdd(eb, 25); HitAdd(sb, 25); HitAdd(cb, 26);
+    } else {
+        const float bw = 60.f, bgap = 6.f;
+        const int n = 5;
+        float bx = c2.X + c2.Width - 18.f - (bw * n + bgap * (n - 1));
+        for (int i = 0; i < 4; ++i) {
+            RectF b(bx + i * (bw + bgap), by, bw, 30.f);
+            wchar_t lab[16];
+            swprintf_s(lab, L"%d 天", kDays[i]);
+            DrawBtn(g, b, lab, g_set.retention == kDays[i]);
+            HitAdd(b, 20 + i);
+        }
+        bool custom = true;
+        for (int i = 0; i < 4; ++i) if (g_set.retention == kDays[i]) custom = false;
+        RectF bc(bx + 4.f * (bw + bgap), by, bw, 30.f);
+        DrawBtn(g, bc, L"自定义", custom);
+        HitAdd(bc, 24);
+    }
+    y += hA + gap;
+
+    // 3) 左：开机自启　右：新应用处理
+    const float halfW = (w - gap) * 0.5f;
+    RectF c3a(pad, y, halfW, hC);
+    SettingsCard(g, c3a);
+    CardHead(g, c3a, L"开机自启",
+             g_set.autostart ? L"已开启：登录 Windows 后自动运行" : L"已关闭：需要手动启动");
+    RectF ba(c3a.X + c3a.Width - 18.f - 104.f, c3a.Y + (hC - 30.f) * 0.5f, 104.f, 30.f);
+    DrawBtn(g, ba, g_set.autostart ? L"关闭自启" : L"开启自启", g_set.autostart);
     HitAdd(ba, 30);
-    y += rowH + gap;
 
-    // 4) 白名单
-    float h = vh - statusH - 14.f - y;
-    if (h < 190.f) h = 190.f;
-    RectF c4(pad, y, w, h);
+    RectF c3b(pad + halfW + gap, y, halfW, hC);
+    SettingsCard(g, c3b);
+    const wchar_t* naSub = L"名单外应用弹窗提醒，点击加入";
+    if (g_set.newapp == L"auto") naSub = L"所有应用自动统计，不需要名单";
+    else if (g_set.newapp == L"off") naSub = L"只统计名单内应用，不提醒";
+    CardHead(g, c3b, L"新应用处理", naSub);
+    {
+        static const wchar_t* kLab[3] = {L"自动", L"提醒", L"禁用"};
+        static const wchar_t* kVal[3] = {L"auto", L"notify", L"off"};
+        const float bw2 = 54.f, bg2 = 6.f;
+        float bx2 = c3b.X + c3b.Width - 18.f - (bw2 * 3.f + bg2 * 2.f);
+        for (int i = 0; i < 3; ++i) {
+            RectF b(bx2 + i * (bw2 + bg2), c3b.Y + (hC - 30.f) * 0.5f, bw2, 30.f);
+            DrawBtn(g, b, kLab[i], g_set.newapp == kVal[i]);
+            HitAdd(b, 50 + i);
+        }
+    }
+    y += hC + gap;
+
+    // 4) 名单
+    RectF c4(pad, y, w, wlH);
     SettingsCard(g, c4);
-    CardHead(g, c4, L"统计的应用", L"只统计名单内的进程；移除后立即停止计数，无需重启");
+    const wchar_t* wlSub = L"只统计名单内进程；移除后立即停止计数，无需重启";
+    if (g_set.newapp == L"auto") wlSub = L"自动模式：所有应用都统计，名单仅用于手动参考";
+    else if (g_set.newapp == L"off") wlSub = L"只统计名单内进程；新应用不会提醒";
+    CardHead(g, c4, L"统计的应用", wlSub);
 
     float listTop = c4.Y + 62.f;
     float listBottom = c4.Y + c4.Height - 52.f;
@@ -1153,6 +1243,8 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     RectF ab(c4.X + c4.Width - 18.f - 90.f, c4.Y + c4.Height - 45.f, 90.f, 32.f);
     DrawBtn(g, ab, L"添加", true);
     HitAdd(ab, 40);
+
+    g.ResetClip();
 }
 
 static void DrawCard(Graphics& g, const RectF& r, const wchar_t* label,
@@ -1785,7 +1877,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         if (wp == VK_F5) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
-        else if (wp == VK_RETURN && g_view == 1 && g_editFocus) {
+        else if (wp == VK_RETURN && g_view == 1 && g_retEditFocus) {
+            DoAction(25);
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_ESCAPE && g_retEditFocus) {
+            g_retEditFocus = false;
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_RETURN && g_view == 1 && g_editFocus) {
             DoAction(40);
             InvalidateRect(h, nullptr, FALSE);
         } else if (wp == VK_ESCAPE && g_editFocus) {
@@ -1798,6 +1896,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CHAR:
+        if (g_view == 1 && g_retEditFocus) {
+            if (wp == 8) {
+                if (!g_retEdit.empty()) g_retEdit.pop_back();
+            } else if (wp >= L'0' && wp <= L'9' && g_retEdit.size() < 4) {
+                g_retEdit.push_back((wchar_t)wp);
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         if (g_view == 1 && g_editFocus) {
             if (wp == 8) {
                 if (!g_edit.empty()) g_edit.pop_back();
@@ -1810,6 +1917,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+
+    case WM_MOUSEWHEEL: {
+        if (g_view == 1 && g_setMaxScroll > 0.f) {
+            int d = GET_WHEEL_DELTA_WPARAM(wp);
+            g_setScroll -= (float)d / (float)WHEEL_DELTA * 60.f;
+            if (g_setScroll < 0.f) g_setScroll = 0.f;
+            if (g_setScroll > g_setMaxScroll) g_setScroll = g_setMaxScroll;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
 
     case WM_CLOSE:
         SaveWinPos(h);            // 关窗前最后存一次（点 × 关闭不经过 EXITSIZEMOVE）

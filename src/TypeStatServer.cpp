@@ -23,6 +23,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <string>
@@ -643,10 +644,59 @@ static bool ConfigReadList(std::vector<std::string>& out) {
     return true;
 }
 
-static bool ConfigWriteList(const std::vector<std::string>& list) {
+// 新应用处理模式（[general] newapp）：
+//   auto   = 所有应用自动纳入统计
+//   notify = 未在名单内时弹气泡提醒，点击加入
+//   off    = 仅统计名单内应用，不提醒
+static const char* kNewAppModes[] = {"auto", "notify", "off"};
+
+static bool NewAppModeValid(const std::string& m) {
+    for (const char* v : kNewAppModes) if (m == v) return true;
+    return false;
+}
+
+static std::string ConfigReadNewApp() {
+    wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "notify";
+    char buf[8192] = {0};
+    DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+
+    std::string all(buf, got), cur;
+    bool inGeneral = false;
+    std::string mode = "notify";
+    for (size_t i = 0; i <= all.size(); ++i) {
+        char c = (i < all.size()) ? all[i] : '\n';
+        if (c == '\r') continue;
+        if (c != '\n') { cur += c; continue; }
+        std::string line = cur; cur.clear();
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos) continue;
+        line.erase(0, a);
+        if (line[0] == '[') { inGeneral = (_stricmp(line.c_str(), "[general]") == 0); continue; }
+        if (!inGeneral || line[0] == '#' || line[0] == ';') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(0, 1);
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+        for (auto& ch : k) ch = (char)tolower((unsigned char)ch);
+        if (k == "newapp" && NewAppModeValid(v)) mode = v;
+    }
+    return mode;
+}
+
+static bool ConfigWrite(const std::vector<std::string>& list, const std::string& newapp) {
     wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     std::string s = "# TypeStat 配置\r\n"
-                    "# 只统计下列进程；其余应用不挂钩、不注入\r\n"
+                    "# newapp: auto=自动统计所有应用 / notify=新应用提醒 / off=仅统计名单\r\n"
+                    "[general]\r\n"
+                    "newapp=" + newapp + "\r\n"
+                    "\r\n"
                     "# 一行一个 exe 名，不区分大小写；在设置页修改后立即生效\r\n"
                     "[whitelist]\r\n";
     for (const auto& e : list) { s += e; s += "\r\n"; }
@@ -660,6 +710,16 @@ static bool ConfigWriteList(const std::vector<std::string>& list) {
     WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
     CloseHandle(h);
     return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+static bool ConfigWriteList(const std::vector<std::string>& list) {
+    return ConfigWrite(list, ConfigReadNewApp());
+}
+
+static bool ConfigWriteNewApp(const std::string& mode) {
+    std::vector<std::string> wl;
+    ConfigReadList(wl);
+    return ConfigWrite(wl, mode);
 }
 
 // 白名单字符集：小写字母、数字、点、下划线、连字符；必须短于事件里的 12 字节
@@ -796,11 +856,12 @@ static std::string SettingsJson() {
     std::vector<std::string> wl;
     ConfigReadList(wl);
     const char* mode = AutostartMode();
+    std::string newapp = ConfigReadNewApp();
     std::string s;
     Appendf(s, "{\"ok\":true,\"paused\":%s,\"retention_days\":%d,"
-               "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"whitelist\":[",
+               "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"newapp\":\"%s\",\"whitelist\":[",
             PausedNow() ? "true" : "false", RetentionDays(),
-            strcmp(mode, "none") ? "true" : "false", mode);
+            strcmp(mode, "none") ? "true" : "false", mode, newapp.c_str());
     for (size_t i = 0; i < wl.size(); ++i)
         Appendf(s, "%s\"%s\"", i ? "," : "", wl[i].c_str());
     Appendf(s, "]}");
@@ -983,6 +1044,26 @@ static void HandleClient(SOCKET c) {
             PruneOld();
             if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
             Log("retention=%d days", days);
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/newapp") {
+            std::string mode;
+            if (!JsonStrField(body, "mode", mode) || !NewAppModeValid(mode)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"mode must be auto|notify|off\"}");
+                return;
+            }
+            bool ok = ConfigWriteNewApp(mode);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            if (!ok) {
+                Respond(c, 500, "{\"ok\":false,\"error\":\"write config failed\"}");
+                return;
+            }
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, TS_RELOAD_EVENT);
+            if (ev) { SetEvent(ev); CloseHandle(ev); }
+            Log("newapp mode=%s", mode.c_str());
             Respond(c, 200, SettingsJson());
             return;
         }
@@ -1252,3 +1333,6 @@ int main(int argc, char** argv) {
     }
     return RunServer(fixedPort);
 }
+
+// GUI 子系统入口：服务端由加载器以隐藏窗口方式拉起，控制台子系统会闪一下黑框。
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return main(__argc, __argv); }

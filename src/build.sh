@@ -23,15 +23,15 @@ $ZIG c++ "${CXXFLAGS[@]}" -shared -o "$OUT/TypeStatCore.dll" TypeStatCore.cpp \
   -lole32 -loleaut32 -luuid -luser32 -ladvapi32 -lkernel32
 
 echo "[3/5] TypeStatLoader.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -o "$OUT/TypeStatLoader.exe" TypeStatLoader.cpp \
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatLoader.exe" TypeStatLoader.cpp \
   -lole32 -lshell32 -luser32 -ladvapi32 -lkernel32
 
 echo "[4/5] TypeStatServer.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/sqlite3.o" \
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/sqlite3.o" \
   -lws2_32 -lbcrypt -ladvapi32 -lkernel32 -luser32
 
 echo "[5/5] TypeStatUI.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp \
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp \
   -lgdiplus -lgdi32 -lwinhttp -lws2_32 -ladvapi32 -luser32 -lkernel32 -lole32
 
 ls -l "$OUT"

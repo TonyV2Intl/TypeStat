@@ -21,11 +21,13 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "common.h"
 
 #define WM_TRAY       (WM_APP + 1)
 #define TIMER_POLL    1
+#define TIMER_TRAY    2
 #define MAX_HOOKS     96
 #define MAX_WL        64
 
@@ -50,7 +52,18 @@ static int     g_promptedN = 0;
 static char    g_wl[MAX_WL][64];
 static int     g_wlN = 0;
 static bool    g_verbose = false;
-static PROCESS_INFORMATION g_srv = {0};   // 聚合服务子进程（父进程退出即自退）
+
+// 新应用处理模式（config.ini 的 [general] newapp）
+//   NA_AUTO   : 所有应用都统计（不依赖名单）
+//   NA_NOTIFY : 名单外应用弹气泡提醒，点击加入
+//   NA_OFF    : 只统计名单内应用，不提醒
+enum NewAppMode { NA_OFF = 0, NA_NOTIFY = 1, NA_AUTO = 2 };
+static NewAppMode g_newApp = NA_NOTIFY;
+static bool    g_trayOk = false;
+static UINT    g_taskbarMsg = 0;
+static wchar_t g_trayTip[128] = L"TypeStat 输入统计";
+static void TraySetTip();
+static PROCESS_INFORMATION g_srv = {};   // 聚合服务子进程（父进程退出即自退）
 
 // 挂钩失败缓存：32 位宿主/受保护进程会持续失败，避免每 300ms 重试+刷日志
 struct HookFail { DWORD pid, tid, tick; };
@@ -86,7 +99,11 @@ static void WriteDefaultConfig() {
     if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return;
     const char* def =
         "# TypeStat 配置\r\n"
-        "# 只统计下列进程；其余应用不挂钩、不注入\r\n"
+        "# newapp: auto=自动统计所有应用 / notify=新应用提醒 / off=仅统计名单\r\n"
+        "[general]\r\n"
+        "newapp=notify\r\n"
+        "\r\n"
+        "# 一行一个 exe 名，不区分大小写\r\n"
         "[whitelist]\r\n"
         "chrome.exe\r\n"
         "msedge.exe\r\n"
@@ -98,8 +115,15 @@ static void WriteDefaultConfig() {
     CloseHandle(h);
 }
 
+static NewAppMode ParseNewAppMode(const char* v) {
+    if (_stricmp(v, "auto") == 0) return NA_AUTO;
+    if (_stricmp(v, "off") == 0) return NA_OFF;
+    return NA_NOTIFY;
+}
+
 static void LoadConfig() {
     g_wlN = 0;
+    g_newApp = NA_NOTIFY;
     WriteDefaultConfig();
     wchar_t path[MAX_PATH];
     swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_CONFIG_NAME);
@@ -108,6 +132,7 @@ static void LoadConfig() {
     char buf[8192] = {0};
     DWORD got = 0; ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr); CloseHandle(h);
 
+    char section[32] = {0};   // 当前段名（小写）；空段名按旧格式当白名单处理
     char* p = buf;
     while (*p) {
         char* line = p;
@@ -115,18 +140,46 @@ static void LoadConfig() {
         if (*p) { *p++ = 0; while (*p == '\r' || *p == '\n') ++p; }
 
         while (*line == ' ' || *line == '\t') ++line;
-        if (!*line || *line == '#' || *line == ';' || *line == '[') continue;
+        if (!*line || *line == '#' || *line == ';') continue;
+
+        if (*line == '[') {
+            char* e = strchr(line, ']');
+            if (e) *e = 0;
+            strncpy_s(section, sizeof(section), line + 1, _TRUNCATE);
+            LowerAscii(section);
+            continue;
+        }
+
+        if (strcmp(section, "general") == 0) {
+            char* eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char* key = line;
+            while (*key == ' ' || *key == '\t') ++key;
+            char* v = eq + 1;
+            while (*v == ' ' || *v == '\t') ++v;
+            LowerAscii(key);
+            if (strcmp(key, "newapp") == 0) g_newApp = ParseNewAppMode(v);
+            continue;
+        }
+        if (*section && strcmp(section, "whitelist") != 0) continue;   // 其他段忽略
+
         char* eq = strchr(line, '=');
         if (eq) *eq = 0;
         LowerAscii(line);
         if (g_wlN < MAX_WL) { strncpy_s(g_wl[g_wlN], sizeof(g_wl[0]), line, sizeof(g_wl[0]) - 1); g_wlN++; }
     }
-    Log("config: %d whitelist entries", g_wlN);
+    Log("config: %d whitelist entries, newapp=%d", g_wlN, (int)g_newApp);
 }
 
 static bool IsWhitelisted(const char* exe) {
     for (int i = 0; i < g_wlN; ++i) if (_stricmp(g_wl[i], exe) == 0) return true;
     return false;
+}
+
+// 是否应挂钩该进程：自动模式全收，其余模式只看名单
+static bool ShouldHook(const char* exe) {
+    return g_newApp == NA_AUTO || IsWhitelisted(exe);
 }
 
 static void AddWhitelist(const char* exe) {
@@ -156,7 +209,8 @@ static void CreateShared() {
 static void PublishShared() {
     if (!g_shared) return;
     LONG n = 0;
-    for (int i = 0; i < g_wlN && n < TS_WL_MAX; ++i) {
+    // 自动模式发布 0：DLL 侧约定 wlCount==0 表示"不限名单"
+    for (int i = 0; g_newApp != NA_AUTO && i < g_wlN && n < TS_WL_MAX; ++i) {
         size_t len = strlen(g_wl[i]);
         if (len == 0 || len >= TS_WL_LEN) continue;
         memcpy((void*)g_shared->wl[n], g_wl[i], len + 1);
@@ -276,7 +330,7 @@ static BOOL CALLBACK RescanProc(HWND h, LPARAM) {
     if (!pid) return TRUE;
     char app[64];
     if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return TRUE;
-    if (IsWhitelisted(app)) HookPid(pid);
+    if (ShouldHook(app)) HookPid(pid);
     return TRUE;
 }
 
@@ -284,7 +338,8 @@ static void ReloadConfig() {
     int before = g_wlN;
     LoadConfig();
     PublishShared();
-    Log("config reload: %d -> %d entries", before, g_wlN);
+    TraySetTip();
+    Log("config reload: %d -> %d entries, newapp=%d", before, g_wlN, (int)g_newApp);
     EnumWindows(RescanProc, 0);
 }
 
@@ -298,7 +353,7 @@ static void StartServer() {
     }
     wchar_t cmd[MAX_PATH + 64];
     swprintf_s(cmd, MAX_PATH + 64, L"\"%s\" --parent %lu", exe, (unsigned long)GetCurrentProcessId());
-    STARTUPINFOW si = {0};
+    STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -324,20 +379,48 @@ static void StopServer() {
 }
 
 // ---------- 托盘 ----------
+static void BuildTrayTip() {
+    const wchar_t* mode = L"仅统计名单内应用";
+    if (g_newApp == NA_AUTO) mode = L"自动统计所有应用";
+    else if (g_newApp == NA_NOTIFY) mode = L"新应用会提醒";
+    swprintf_s(g_trayTip, L"TypeStat · %s", mode);
+}
+
 static void TrayAdd() {
-    NOTIFYICONDATAW nid = {0};
+    BuildTrayTip();
+    NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_wnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
-    wcscpy_s(nid.szTip, L"TypeStat 输入统计（未启用应用不会被挂钩）");
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    wcscpy_s(nid.szTip, g_trayTip);
+    g_trayOk = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (g_trayOk) {
+        KillTimer(g_wnd, TIMER_TRAY);
+        Log("tray icon added");
+    } else {
+        // 登录自启常常早于 explorer 的托盘就绪，NIM_ADD 会失败：定时重试直到成功
+        SetTimer(g_wnd, TIMER_TRAY, 2000, nullptr);
+        Log("tray add failed, retry in 2s");
+    }
+}
+
+static void TraySetTip() {
+    if (!g_trayOk) return;
+    BuildTrayTip();
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    wcscpy_s(nid.szTip, g_trayTip);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 static void TrayBalloon(const wchar_t* title, const wchar_t* text) {
-    NOTIFYICONDATAW nid = {0};
+    NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_wnd;
     nid.uID = 1;
@@ -386,15 +469,16 @@ static void HandleForeground(HWND hwnd) {
 
     if (strcmp(app, g_curApp) != 0) { strncpy_s(g_curApp, app, _TRUNCATE); }
 
-    if (IsWhitelisted(app)) {
+    if (ShouldHook(app)) {
         HookPid(pid);
+        if (g_newApp == NA_AUTO) return;   // 自动模式不打扰
         return;
     }
 
     strncpy_s(g_lastUnknown, app, _TRUNCATE);
 
-    // 非白名单：只提示一次（每次运行、每个应用）
-    if (!PromptedBefore(app) && g_promptedN < 16) {
+    // 名单外：只有"提醒"模式弹气泡，且每个应用每次运行只提示一次
+    if (g_newApp == NA_NOTIFY && !PromptedBefore(app) && g_promptedN < 16) {
         strncpy_s(g_prompted[g_promptedN++], sizeof(g_prompted[0]), app, sizeof(g_prompted[0]) - 1);
         wchar_t msg[256];
         swprintf_s(msg, L"「%S」未启用统计，点击此提示添加到白名单", app);
@@ -480,9 +564,9 @@ static void PrintStats(bool reset) {
         if (GetFileAttributesW(srv) != INVALID_FILE_ATTRIBUTES) {
             wchar_t cmd[MAX_PATH + 32];
             swprintf_s(cmd, MAX_PATH + 32, L"\"%s\" --reset", srv);
-            STARTUPINFOW si = {0}; si.cb = sizeof(si);
+            STARTUPINFOW si = {}; si.cb = sizeof(si);
             si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi = {0};
+            PROCESS_INFORMATION pi = {};
             if (CreateProcessW(srv, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                                nullptr, g_dir, &si, &pi)) {
                 WaitForSingleObject(pi.hProcess, 4000);
@@ -510,9 +594,9 @@ static void LaunchUI() {
         Log("ui exe not found");
         return;
     }
-    STARTUPINFOW si = {0};
+    STARTUPINFOW si = {};
     si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {0};
+    PROCESS_INFORMATION pi = {};
     if (CreateProcessW(exe, nullptr, nullptr, nullptr, FALSE, 0, nullptr, g_dir, &si, &pi)) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
@@ -522,10 +606,16 @@ static void LaunchUI() {
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    // explorer 重启后会广播 TaskbarCreated：托盘图标需要重新注册，否则永久消失
+    if (g_taskbarMsg && msg == g_taskbarMsg) {
+        g_trayOk = false;
+        TrayAdd();
+        return 0;
+    }
     switch (msg) {
     case WM_TRAY:
-        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_BALLOONUSERCLICK) {
-            // 点击气泡/图标：把"最近一个未启用应用"加入白名单
+        if (LOWORD(lp) == NIN_BALLOONUSERCLICK) {
+            // 只处理"点击提醒气泡"：把最近一个未启用应用加入白名单
             char app[64] = {0};
             strncpy_s(app, g_lastUnknown, _TRUNCATE);
             if (*app && !IsWhitelisted(app)) {
@@ -538,6 +628,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 swprintf_s(m, L"已添加「%S」，立即生效", app);
                 TrayBalloon(L"TypeStat", m);
             }
+        } else if (LOWORD(lp) == WM_LBUTTONUP) {
+            LaunchUI();          // 左键：打开统计窗口
         } else if (LOWORD(lp) == WM_RBUTTONUP) {
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, L"添加当前应用到白名单");
@@ -548,13 +640,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetForegroundWindow(h);
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
             DestroyMenu(m);
-            if (cmd == 1) { SendMessageW(h, WM_TRAY, 0, MAKELPARAM(WM_LBUTTONUP, 0)); }
+            if (cmd == 1) {
+                HWND fg = GetForegroundWindow();
+                DWORD pid = 0;
+                if (fg) GetWindowThreadProcessId(fg, &pid);
+                char app[64] = {0};
+                if (pid && ExeNameOf(pid, app, sizeof(app)) && *app) {
+                    AddWhitelist(app);
+                    HookPid(pid);
+                    wchar_t msg[160];
+                    swprintf_s(msg, L"已添加「%S」，立即生效", app);
+                    TrayBalloon(L"TypeStat", msg);
+                }
+            }
             else if (cmd == 2) { LaunchUI(); }
             else if (cmd == 3) { PostMessageW(h, WM_CLOSE, 0, 0); }
         }
         return 0;
 
     case WM_TIMER:
+        if (wp == TIMER_TRAY) {
+            if (!g_trayOk) TrayAdd();
+            else KillTimer(h, TIMER_TRAY);
+            return 0;
+        }
         if (wp == TIMER_POLL) {
             if (g_evtStop && WaitForSingleObject(g_evtStop, 0) == WAIT_OBJECT_0) {
                 Log("stop event signaled, exiting");
@@ -574,10 +683,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         KillTimer(h, TIMER_POLL);
+        KillTimer(h, TIMER_TRAY);
         UnhookAll();
         StopServer();
         if (g_evtStop) SetEvent(g_evtStop);
-        NOTIFYICONDATAW nid = {0};
+        NOTIFYICONDATAW nid = {};
         nid.cbSize = sizeof(nid); nid.hWnd = h; nid.uID = 1;
         Shell_NotifyIconW(NIM_DELETE, &nid);
         PostQuitMessage(0);
@@ -648,7 +758,7 @@ int main(int argc, char** argv) {
     }
 
     g_inst = GetModuleHandleW(nullptr);
-    WNDCLASSEXW wc = {0};
+    WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = g_inst;
@@ -659,6 +769,7 @@ int main(int argc, char** argv) {
                             0, 0, 0, 0, nullptr, nullptr, g_inst, nullptr);
     if (!g_wnd) { Log("CreateWindow failed err=%lu", GetLastError()); return 4; }
 
+    g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     TrayAdd();
     SetTimer(g_wnd, TIMER_POLL, 300, nullptr);
 
@@ -679,7 +790,7 @@ int main(int argc, char** argv) {
                         if (!pid) return;
                         char app[64];
                         if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
-                        if (IsWhitelisted(app)) HookPid(pid);
+                        if (ShouldHook(app)) HookPid(pid);
                     }, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     StartServer();
@@ -695,3 +806,6 @@ int main(int argc, char** argv) {
     if (g_hDll) FreeLibrary(g_hDll);
     return 0;
 }
+
+// GUI 子系统入口：避免登录自启时闪出控制台窗口；命令行参数经由 __argc/__argv 透传。
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return main(__argc, __argv); }
