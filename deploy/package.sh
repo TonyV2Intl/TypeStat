@@ -18,7 +18,7 @@ python3 - <<'PY'
 import struct, sys, os
 
 FILES = ["dist/TypeStatLoader.exe", "dist/TypeStatServer.exe",
-         "dist/TypeStatUI.exe", "dist/TypeStatCore.dll"]
+         "dist/TypeStatUI.exe", "dist/TypeStatCore.dll", "dist/TypeStatUpdater.exe"]
 bad = []
 for p in FILES:
     if not os.path.exists(p):
@@ -39,7 +39,7 @@ if bad:
           file=sys.stderr)
     sys.exit(1)
 
-print("签名检查：4 个二进制均未签名，允许打包")
+print("签名检查：5 个二进制均未签名，允许打包")
 PY
 
 NAME="TypeStat-$VER-win64"
@@ -47,7 +47,7 @@ STAGE="build/pkg/$NAME"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/payload"
 
-cp dist/TypeStatLoader.exe dist/TypeStatServer.exe dist/TypeStatUI.exe dist/TypeStatCore.dll "$STAGE/payload/"
+cp dist/TypeStatLoader.exe dist/TypeStatServer.exe dist/TypeStatUI.exe dist/TypeStatCore.dll dist/TypeStatUpdater.exe "$STAGE/payload/"
 cp deploy/payload/config.ini "$STAGE/payload/"
 cp deploy/install.ps1 deploy/uninstall.ps1 deploy/verify.ps1 deploy/README.txt "$STAGE/"
 cp LICENSE "$STAGE/"

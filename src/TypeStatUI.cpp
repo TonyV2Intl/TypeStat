@@ -20,6 +20,7 @@
 #include <objidl.h>      // PROPID（GDI+ 头文件需要，WIN32_LEAN_AND_MEAN 下不自带）
 #include <gdiplus.h>
 #include <winhttp.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -28,11 +29,14 @@
 #include <vector>
 #include <utility>
 #include "common.h"
+#include "json_min.h"
+#include "update_common.h"
+#include "update_client.h"
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.4.0"
-#define TS_UI_VER_W  L"0.4.0"
+#define TS_UI_VER    "0.5.0"
+#define TS_UI_VER_W  L"0.5.0"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -46,6 +50,7 @@ struct Theme {
     Color textSec;     // 次要文字
     Color textMuted;   // 弱化文字
     Color accent;      // 主色（今日数字、柱状图）
+    Color accentSoft;  // 主色浅底（更新横幅）
     Color track;       // 条形轨道
     Color ok;          // 运行中
     Color off;         // 未运行 / 错误
@@ -62,6 +67,7 @@ static const Theme kLight = {
     Color(255, 92, 100, 112),
     Color(255, 146, 153, 164),
     Color(255, 37, 99, 235),
+    Color(255, 232, 240, 255),
     Color(255, 238, 240, 244),
     Color(255, 22, 163, 74),
     Color(255, 190, 60, 60),
@@ -79,6 +85,7 @@ static const Theme kLight = {
     Color(255, 160, 167, 178),
     Color(255, 118, 125, 136),
     Color(255, 96, 165, 250),
+    Color(255, 30, 48, 78),
     Color(255, 44, 48, 56),
     Color(255, 74, 222, 128),
     Color(255, 240, 120, 120),
@@ -169,6 +176,7 @@ struct SettingsState {
     bool autostart = false;
     int  retention = 365;
     std::wstring newapp = L"notify";   // auto / notify / off
+    std::wstring proxy;                // 更新用 HTTP 代理，空=直连
     std::wstring mode;
     std::vector<std::wstring> wl;
     std::wstring err;
@@ -183,6 +191,8 @@ static std::wstring g_retEdit;         // 自定义保留天数的输入框
 static bool         g_retEditFocus = false;
 static float        g_setScroll = 0.f; // 设置页滚动偏移
 static float        g_setMaxScroll = 0.f;
+static std::wstring g_proxyEdit;       // 网络代理输入框
+static bool         g_proxyFocus = false;
 
 // ---------- 应用详情页 ----------
 struct AppDetail {
@@ -262,164 +272,7 @@ static void CreateFonts() {
     g_fStatus    = mk(fam, S(11.0f), FontStyleRegular);
 }
 
-// ---------- 极简 JSON ----------
-struct JVal {
-    enum Type { NUL, NUM, STR, BOOL, ARR, OBJ } t = NUL;
-    double num = 0;
-    bool   b = false;
-    std::string str;
-    std::vector<JVal> arr;
-    std::vector<std::pair<std::string, JVal>> obj;
-
-    const JVal* get(const char* k) const {
-        if (t != OBJ) return nullptr;
-        for (const auto& kv : obj) if (kv.first == k) return &kv.second;
-        return nullptr;
-    }
-    long long asInt() const {
-        if (t == NUM) return (long long)(num < 0 ? num - 0.5 : num + 0.5);
-        if (t == STR) return _strtoi64(str.c_str(), nullptr, 10);
-        return 0;
-    }
-    std::wstring asW() const {
-        if (t != STR || str.empty()) return L"";
-        int n = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.size(), nullptr, 0);
-        std::wstring w((size_t)(n > 0 ? n : 0), L'\0');
-        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.size(), &w[0], n);
-        return w;
-    }
-};
-
-struct JParser {
-    const char* p;
-    const char* e;
-    bool fail = false;
-
-    void ws() { while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; }
-
-    static void Utf8(std::string& o, unsigned cp) {
-        if (cp < 0x80) o += (char)cp;
-        else if (cp < 0x800) {
-            o += (char)(0xC0 | (cp >> 6));
-            o += (char)(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            o += (char)(0xE0 | (cp >> 12));
-            o += (char)(0x80 | ((cp >> 6) & 0x3F));
-            o += (char)(0x80 | (cp & 0x3F));
-        } else {
-            o += (char)(0xF0 | (cp >> 18));
-            o += (char)(0x80 | ((cp >> 12) & 0x3F));
-            o += (char)(0x80 | ((cp >> 6) & 0x3F));
-            o += (char)(0x80 | (cp & 0x3F));
-        }
-    }
-
-    std::string str() {
-        std::string o;
-        if (p >= e || *p != '"') { fail = true; return o; }
-        ++p;
-        while (p < e && *p != '"') {
-            if (*p != '\\') { o += *p++; continue; }
-            ++p;
-            if (p >= e) break;
-            switch (*p) {
-            case 'n': o += '\n'; ++p; break;
-            case 'r': o += '\r'; ++p; break;
-            case 't': o += '\t'; ++p; break;
-            case 'b': o += '\b'; ++p; break;
-            case 'f': o += '\f'; ++p; break;
-            case '/': o += '/';  ++p; break;
-            case '"': o += '"';  ++p; break;
-            case '\\': o += '\\'; ++p; break;
-            case 'u': {
-                unsigned cp = 0;
-                ++p;
-                for (int i = 0; i < 4 && p < e; ++i, ++p) {
-                    char c = *p;
-                    cp <<= 4;
-                    if (c >= '0' && c <= '9') cp |= (unsigned)(c - '0');
-                    else if (c >= 'a' && c <= 'f') cp |= (unsigned)(c - 'a' + 10);
-                    else if (c >= 'A' && c <= 'F') cp |= (unsigned)(c - 'A' + 10);
-                    else { fail = true; return o; }
-                }
-                if (cp >= 0xD800 && cp <= 0xDBFF && p + 5 < e && p[0] == '\\' && p[1] == 'u') {
-                    unsigned lo = 0;
-                    const char* q = p + 2;
-                    for (int i = 0; i < 4 && q < e; ++i, ++q) {
-                        char c = *q;
-                        lo <<= 4;
-                        if (c >= '0' && c <= '9') lo |= (unsigned)(c - '0');
-                        else if (c >= 'a' && c <= 'f') lo |= (unsigned)(c - 'a' + 10);
-                        else if (c >= 'A' && c <= 'F') lo |= (unsigned)(c - 'A' + 10);
-                    }
-                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        p = q;
-                    }
-                }
-                Utf8(o, cp);
-                break;
-            }
-            default: fail = true; return o;
-            }
-        }
-        if (p < e && *p == '"') ++p; else fail = true;
-        return o;
-    }
-
-    JVal val() {
-        ws();
-        JVal v;
-        if (p >= e) { fail = true; return v; }
-        if (*p == '{') {
-            v.t = JVal::OBJ; ++p; ws();
-            if (p < e && *p == '}') { ++p; return v; }
-            for (;;) {
-                ws();
-                std::string k = str();
-                ws();
-                if (p >= e || *p != ':') { fail = true; return v; }
-                ++p;
-                v.obj.emplace_back(std::move(k), val());
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == '}') { ++p; break; }
-                fail = true; return v;
-            }
-        } else if (*p == '[') {
-            v.t = JVal::ARR; ++p; ws();
-            if (p < e && *p == ']') { ++p; return v; }
-            for (;;) {
-                v.arr.push_back(val());
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == ']') { ++p; break; }
-                fail = true; return v;
-            }
-        } else if (*p == '"') {
-            v.t = JVal::STR; v.str = str();
-        } else if (!strncmp(p, "true", 4)) {
-            v.t = JVal::BOOL; v.b = true; p += 4;
-        } else if (!strncmp(p, "false", 5)) {
-            v.t = JVal::BOOL; v.b = false; p += 5;
-        } else if (!strncmp(p, "null", 4)) {
-            v.t = JVal::NUL; p += 4;
-        } else {
-            char* end = nullptr;
-            v.t = JVal::NUM;
-            v.num = strtod(p, &end);
-            if (!end || end == p) { fail = true; return v; }
-            p = end;
-        }
-        return v;
-    }
-};
-
-static bool ParseJson(const std::string& s, JVal& out) {
-    JParser jp{s.c_str(), s.c_str() + s.size()};
-    out = jp.val();
-    return !jp.fail;
-}
+// JSON 解析见 json_min.h（v0.5 起抽到独立头文件，更新清单也用它）
 
 // ---------- HTTP ----------
 // 端口探活：非阻塞 connect + 300ms select。某些环境下连"未监听"端口不是快速
@@ -544,6 +397,9 @@ static void FillSettings(const JVal& root) {
     }
     const JVal* na = root.get("newapp");
     if (na && na->t == JVal::STR) g_set.newapp = na->asW();
+    const JVal* px = root.get("proxy");
+    if (px && px->t == JVal::STR) g_set.proxy = px->asW();
+    if (!g_proxyFocus) g_proxyEdit = g_set.proxy;
     const JVal* wl = root.get("whitelist");
     if (wl && wl->t == JVal::ARR) {
         for (const auto& e : wl->arr) {
@@ -580,6 +436,358 @@ static bool PostSetting(const wchar_t* path, const std::string& json, std::wstri
     return false;
 }
 
+static void SetErr(const std::wstring& e);
+
+// ---------- 自动更新：状态机 ----------
+// 网络与校验在 update_client.h；本段只负责线程、状态、进度和交互。
+// 约束：工作线程绝不碰 HWND 以外的 UI 状态；字符串一律在 g_updCs 下读写。
+enum UpdPhase {
+    UP_IDLE = 0,
+    UP_CHECKING,
+    UP_UPTODATE,
+    UP_AVAIL,
+    UP_DOWNLOADING,
+    UP_READY,
+    UP_ERROR,
+};
+
+struct UpdateState {
+    volatile LONG phase = UP_IDLE;
+    volatile LONG pct = 0;        // 0..1000
+    volatile LONG mirror = 0;     // 0=直连 1..=镜像
+    volatile LONG busy = 0;
+    volatile LONG haveInfo = 0;
+    std::wstring proxy;
+    std::wstring ver, changelog, url, sha, err, stage, pageUrl, zipPath;
+    unsigned long long size = 0;
+    unsigned long long got = 0;
+};
+static UpdateState g_upd;
+static CRITICAL_SECTION g_updCs;
+static bool g_updCsInit = false;
+static HWND g_updHwnd = nullptr;
+static volatile LONG g_updBannerHide = 0;
+static bool g_updLaunching = false;
+static int  g_autoTries = 0;
+
+#define WM_APP_UPDATE       (WM_APP + 21)
+#define WM_APP_UPDATE_POPUP (WM_APP + 22)
+
+static void UpdLock()   { if (g_updCsInit) EnterCriticalSection(&g_updCs); }
+static void UpdUnlock() { if (g_updCsInit) LeaveCriticalSection(&g_updCs); }
+static int  UpdPhaseNow() { return (int)InterlockedCompareExchange(&g_upd.phase, 0, 0); }
+static bool UpdBusy()     { return InterlockedCompareExchange(&g_upd.busy, 0, 0) != 0; }
+static bool UpdHaveInfo() { return InterlockedCompareExchange(&g_upd.haveInfo, 0, 0) != 0; }
+static void UpdPost()     { if (g_updHwnd) PostMessageW(g_updHwnd, WM_APP_UPDATE, 0, 0); }
+
+static void UpdSetPhase(int ph) {
+    InterlockedExchange(&g_upd.phase, ph);
+    UpdPost();
+}
+
+static unsigned long long UpdNowFt() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+// 启动自动检查：默认开，可在设置页关掉；环境变量只用于自动化测试
+static bool UpdAutoCheckEnabled() {
+    wchar_t env[8] = {0};
+    if (GetEnvironmentVariableW(L"TYPESTAT_UPDATE_NO_AUTOCHECK", env, 8) > 0) return false;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return true;
+    DWORD v = 1, cb = sizeof(v), type = 0;
+    LONG rc = RegQueryValueExW(k, L"AutoCheck", nullptr, &type, (BYTE*)&v, &cb);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD || cb != sizeof(v)) return true;
+    return v != 0;
+}
+
+static void UpdSetAutoCheck(bool on) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, nullptr, 0,
+                        KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    DWORD v = on ? 1 : 0;
+    RegSetValueExW(k, L"AutoCheck", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(k);
+}
+
+static bool UpdShouldAutoCheck() {
+    if (!UpdAutoCheckEnabled()) return false;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return true;
+    unsigned long long last = 0;
+    DWORD cb = sizeof(last), type = 0;
+    LONG rc = RegQueryValueExW(k, L"LastUpdateCheck", nullptr, &type, (BYTE*)&last, &cb);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS || type != REG_QWORD || cb != sizeof(last)) return true;
+    const unsigned long long day = 24ull * 60 * 60 * 10000000ull;
+    return (UpdNowFt() - last) > day;      // 时钟回拨时差值为负（无符号溢出）→ 直接检查
+}
+
+static void UpdSaveLastCheck() {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, nullptr, 0,
+                        KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    unsigned long long now = UpdNowFt();
+    RegSetValueExW(k, L"LastUpdateCheck", 0, REG_QWORD, (const BYTE*)&now, sizeof(now));
+    RegCloseKey(k);
+}
+
+static void UpdOpenPage() {
+    std::wstring page;
+    UpdLock(); page = g_upd.pageUrl; UpdUnlock();
+    if (page.empty()) page = TS_RELEASE_PAGE;
+    ShellExecuteW(g_updHwnd, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// 只在"一个 HTTP 响应都没拿到"时提示断网；清单格式错误留给卡片里的错误文案
+static void UpdShowNetPopup() {
+    std::wstring page;
+    UpdLock(); page = g_upd.pageUrl; UpdUnlock();
+    if (page.empty()) page = TS_RELEASE_PAGE;
+    int r = MessageBoxW(g_updHwnd,
+        L"当前网络无法连接更新服务器。\n\n"
+        L"jsDelivr 与 GitHub 都不可达，可能是网络受限或代理设置不正确。\n"
+        L"是否打开 GitHub 发布页手动下载？",
+        L"TypeStat 检查更新", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+    if (r == IDYES) UpdOpenPage();
+}
+
+static void UpdProgressCb(void*, unsigned long long got, unsigned long long total) {
+    unsigned long long denom = total ? total : g_upd.size;
+    int pct = denom ? (int)(got * 1000ull / denom) : 0;
+    if (pct > 1000) pct = 1000;
+    LONG old = InterlockedExchange(&g_upd.pct, pct);
+    g_upd.got = got;
+    static DWORD last = 0;
+    DWORD now = GetTickCount();
+    if (pct != old && now - last >= 200) { last = now; UpdPost(); }
+}
+
+static void UpdAttemptCb(void*, int mirror) {
+    InterlockedExchange(&g_upd.mirror, mirror);
+    InterlockedExchange(&g_upd.pct, 0);
+    UpdLock();
+    if (mirror == 0) {
+        g_upd.stage = L"正在直连下载…";
+    } else {
+        wchar_t b[96];
+        swprintf_s(b, L"直连失败，正在通过镜像 %d 重试…", mirror);
+        g_upd.stage = b;
+    }
+    UpdUnlock();
+    UpdPost();
+}
+
+static DWORD WINAPI UpdCheckThread(LPVOID param) {
+    bool manual = param != nullptr;
+    TsUpdateInfo info;
+    std::wstring err, used, stage, proxy;
+    UpdLock(); proxy = g_upd.proxy; UpdUnlock();
+
+    bool netFail = false;
+    bool ok = TsFetchLatest(proxy, L"TypeStat/" TS_UI_VER_W, info, err, netFail, used, stage);
+    if (!ok) {
+        UpdLock();
+        g_upd.err = err;
+        g_upd.stage.clear();
+        UpdUnlock();
+        UpdSetPhase(UP_ERROR);
+        InterlockedExchange(&g_upd.busy, 0);
+        if (manual && netFail && g_updHwnd)
+            PostMessageW(g_updHwnd, WM_APP_UPDATE_POPUP, 0, 0);
+        return 0;
+    }
+
+    UpdSaveLastCheck();
+    UpdLock();
+    g_upd.ver = info.version;
+    g_upd.changelog = info.changelog;
+    g_upd.url = info.url;
+    g_upd.sha = info.sha256;
+    g_upd.size = info.size;
+    g_upd.pageUrl = info.page;
+    g_upd.err.clear();
+    g_upd.stage = L"清单来源：" + used;
+    UpdUnlock();
+
+    bool newer = TsCompareVersion(info.version.c_str(), TS_UI_VER_W) > 0;
+    InterlockedExchange(&g_upd.haveInfo, newer ? 1 : 0);
+    if (newer) {
+        InterlockedExchange(&g_updBannerHide, 0);   // 新检测到版本，重新显示横幅
+    }
+    UpdSetPhase(newer ? UP_AVAIL : UP_UPTODATE);
+    InterlockedExchange(&g_upd.busy, 0);
+    return 0;
+}
+
+static DWORD WINAPI UpdDownloadThread(LPVOID) {
+    TsUpdateInfo info;
+    std::wstring proxy;
+    UpdLock();
+    info.version = g_upd.ver;
+    info.url = g_upd.url;
+    info.sha256 = g_upd.sha;
+    info.size = g_upd.size;
+    info.page = g_upd.pageUrl;
+    proxy = g_upd.proxy;
+    UpdUnlock();
+
+    std::wstring dir = TsDataFile(L"update");
+    TsDlCb cb;
+    cb.attempt = UpdAttemptCb;
+    cb.progress = UpdProgressCb;
+    TsDownloadOut out;
+    bool ok = !dir.empty() &&
+              TsDownloadPackage(info, proxy, L"TypeStat/" TS_UI_VER_W, dir, cb, out);
+
+    if (!ok) {
+        UpdLock();
+        g_upd.err = out.err.empty() ? L"下载失败" : out.err;
+        g_upd.stage.clear();
+        UpdUnlock();
+        UpdSetPhase(UP_ERROR);
+        InterlockedExchange(&g_upd.busy, 0);
+        if (out.netFail && g_updHwnd)
+            PostMessageW(g_updHwnd, WM_APP_UPDATE_POPUP, 0, 0);
+        return 0;
+    }
+
+    UpdLock(); g_upd.zipPath = out.zipPath; UpdUnlock();
+    InterlockedExchange(&g_upd.pct, 1000);
+    UpdSetPhase(UP_READY);
+    InterlockedExchange(&g_upd.busy, 0);
+    return 0;
+}
+
+static void StartCheck(bool manual) {
+    if (!g_updCsInit) return;
+    if (InterlockedCompareExchange(&g_upd.busy, 1, 0) != 0) return;
+    InterlockedExchange(&g_upd.phase, UP_CHECKING);
+    InterlockedExchange(&g_upd.pct, 0);
+    InterlockedExchange(&g_upd.mirror, 0);
+    InterlockedExchange(&g_upd.haveInfo, 0);   // 重新检查后以新结果为准
+    UpdLock();
+    g_upd.proxy = g_set.proxy;
+    g_upd.err.clear();
+    g_upd.stage = L"正在获取更新清单…";
+    UpdUnlock();
+    UpdPost();
+
+    HANDLE t = CreateThread(nullptr, 0, UpdCheckThread,
+                            (LPVOID)(manual ? (INT_PTR)1 : (INT_PTR)0), 0, nullptr);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_upd.busy, 0);
+}
+
+static void StartDownload() {
+    if (!g_updCsInit) return;
+    if (!UpdHaveInfo()) { StartCheck(true); return; }
+    if (UpdPhaseNow() != UP_AVAIL && UpdPhaseNow() != UP_ERROR) return;
+    if (InterlockedCompareExchange(&g_upd.busy, 1, 0) != 0) return;
+    InterlockedExchange(&g_upd.phase, UP_DOWNLOADING);
+    InterlockedExchange(&g_upd.pct, 0);
+    InterlockedExchange(&g_upd.mirror, 0);
+    UpdLock();
+    g_upd.got = 0;
+    g_upd.err.clear();
+    g_upd.stage = L"正在连接下载服务器…";
+    UpdUnlock();
+    UpdPost();
+
+    HANDLE t = CreateThread(nullptr, 0, UpdDownloadThread, nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_upd.busy, 0);
+}
+
+// 下载完成 → 启动 updater → 通知 loader/server 退出 → 本进程立即退出
+static void UpdLaunch() {
+    if (g_updLaunching) return;
+    std::wstring zip;
+    UpdLock(); zip = g_upd.zipPath; UpdUnlock();
+
+    std::wstring dir = TsExeDir();
+    std::wstring upd = dir + L"\\TypeStatUpdater.exe";
+    if (zip.empty() || GetFileAttributesW(zip.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(upd.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        UpdLock();
+        g_upd.err = L"更新程序或安装包缺失，请重新安装或手动下载";
+        UpdUnlock();
+        UpdSetPhase(UP_ERROR);
+        return;
+    }
+    g_updLaunching = true;
+
+    std::wstring cmd = L"\"" + upd + L"\" --zip \"" + zip + L"\" --dir \"" + dir + L"\" --wait 25";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(upd.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0,
+                        nullptr, dir.c_str(), &si, &pi)) {
+        g_updLaunching = false;
+        UpdLock();
+        g_upd.err = L"无法启动更新程序，请手动下载安装";
+        UpdUnlock();
+        UpdSetPhase(UP_ERROR);
+        TsUpdateLog("CreateProcess updater failed err=%lu", GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    TsUpdateLog("updater launched, zip=%s", TsNarrow(zip).c_str());
+
+    // loader 收到 Stop 会顺带停掉 server；再单独通知一次，防止 loader 不在
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_STOP_EVENT);
+    if (ev) { SetEvent(ev); CloseHandle(ev); }
+    HANDLE se = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_SERVER_STOP);
+    if (se) { SetEvent(se); CloseHandle(se); }
+
+    PostMessageW(g_updHwnd, WM_CLOSE, 0, 0);   // 主程序立即退出，把文件让给 updater
+}
+
+static bool ValidProxyText(const std::wstring& s) {
+    if (s.empty()) return true;
+    if (s.size() > 64) return false;
+    std::wstring t = s;
+    if (t.rfind(L"http://", 0) == 0) t = t.substr(7);
+    if (t.find(L"://") != std::wstring::npos) return false;
+    if (t.find(L'/') != std::wstring::npos || t.find(L'@') != std::wstring::npos) return false;
+    size_t colon = t.rfind(L':');
+    if (colon == std::wstring::npos || colon == 0 || colon + 1 >= t.size()) return false;
+    int port = _wtoi(t.c_str() + colon + 1);
+    if (port < 1 || port > 65535) return false;
+    for (size_t i = 0; i < colon; ++i) {
+        wchar_t c = t[i];
+        bool okc = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                   (c >= L'0' && c <= L'9') || c == L'.' || c == L'-' ||
+                   c == L'_' || c == L'[' || c == L']';
+        if (!okc) return false;
+    }
+    return true;
+}
+
+static void SaveProxy() {
+    if (!ValidProxyText(g_proxyEdit)) {
+        SetErr(L"代理格式应为 host:port，例如 127.0.0.1:7890");
+        return;
+    }
+    std::string p(g_proxyEdit.begin(), g_proxyEdit.end());
+    std::string j = "{\"proxy\":\"" + p + "\"}";
+    std::wstring err;
+    if (PostSetting(L"/api/settings/proxy", j, err)) {
+        g_proxyFocus = false;
+        g_proxyEdit = g_set.proxy;   // 服务端会去掉 http:// 前缀
+    } else {
+        SetErr(err);
+    }
+}
+
 static bool ValidExe(const std::wstring& s) {
     if (s.empty() || s.size() > 31) return false;
     bool dot = false;
@@ -597,6 +805,23 @@ static void SetErr(const std::wstring& e) { g_set.err = e; g_set.errTick = GetTi
 // 存 HKCU\Software\TypeStat\UI（UI 本地偏好；config.ini 的唯一写者是 Server，UI 不碰）。
 // 保存的是窗口外框（GetWindowRect 的物理像素），恢复前必须校验：
 // 拔掉副屏或改分辨率后原坐标可能落在任何屏幕之外，直接恢复会让窗口"消失"。
+// 更新器把旧文件改名为 *.old.<pid>，被占用的等到宿主退出后才能删。
+// UI 重启时已无占用，顺手清掉；失败就留给下次或重启。
+static void CleanUpdateLeftovers() {
+    std::wstring dir = TsExeDir();
+    if (dir.empty()) return;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW((dir + L"\\TypeStat*.old.*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring p = dir + L"\\" + fd.cFileName;
+        if (DeleteFileW(p.c_str()))
+            TsUpdateLog("cleaned leftover %s", TsNarrow(p).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 static void SaveWinPos(HWND h) {
     RECT r;
     if (!h || !GetWindowRect(h, &r)) return;
@@ -659,9 +884,20 @@ static bool ClampWinRect(RECT& r) {
 static void DoAction(int id) {
     g_hoverDay = -1;    // 任何交互都换屏，悬停态不留到新视图
     if (id == 1) { g_view = 0; return; }
-    if (id == 2) { g_view = 1; g_setScroll = 0.f; LoadSettings(); return; }
+    if (id == 2) { g_view = 1; g_setScroll = 0.f; g_proxyFocus = false; LoadSettings(); return; }
     if (id == 3) { g_view = 0; return; }          // 详情页：返回统计
-    if (id == 41) { g_editFocus = true; g_retEditFocus = false; return; }
+    if (id == 41) { g_editFocus = true; g_retEditFocus = false; g_proxyFocus = false; return; }
+    if (id == 64) { g_proxyFocus = true; g_retEditFocus = false; g_editFocus = false; return; }
+    if (id == 65) { SaveProxy(); return; }
+
+    // 更新相关
+    if (id == 60) { StartCheck(true); return; }
+    if (id == 61) { StartDownload(); return; }     // 没有清单会先重新检查
+    if (id == 62) { StartDownload(); return; }
+    if (id == 63) { UpdOpenPage(); return; }
+    if (id == 70) { g_view = 1; g_setScroll = 0.f; g_proxyFocus = false; LoadSettings(); return; }
+    if (id == 71) { InterlockedExchange(&g_updBannerHide, 1); return; }
+    if (id == 66) { UpdSetAutoCheck(!UpdAutoCheckEnabled()); return; }
 
     // 统计页时间范围 Tab（今日 / 7 天 / 30 天 / 全部）
     if (id >= 5 && id <= 8) {
@@ -1091,11 +1327,37 @@ static void SettingsCard(Graphics& g, const RectF& c) {
     StrokeRound(g, c, 12.f, g_theme->cardBorder, 1.f);
 }
 
+// 把多行 changelog 压成一行（卡片里只展示摘要，完整内容去发布页看）
+static std::wstring OneLine(const std::wstring& s, size_t maxLen = 120) {
+    std::wstring o;
+    o.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c == L'\r') continue;
+        if (c == L'\n' || c == L'\t') {
+            if (!o.empty() && o.back() != L' ') o += L' ';
+        } else {
+            o += c;
+        }
+    }
+    while (!o.empty() && o.back() == L' ') o.pop_back();
+    if (o.size() > maxLen) { o.resize(maxLen); o += L"…"; }
+    return o;
+}
+
+static std::wstring SizeText(unsigned long long bytes) {
+    wchar_t b[48];
+    if (bytes >= 1024ull * 1024) swprintf_s(b, L"%.1f MB", (double)bytes / 1048576.0);
+    else if (bytes >= 1024) swprintf_s(b, L"%.0f KB", (double)bytes / 1024.0);
+    else swprintf_s(b, L"%llu B", bytes);
+    return b;
+}
+
 static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) {
     const float statusH = 34.f, gap = 12.f;
+    const float hU = 156.f, hP = 94.f;         // 软件更新 / 网络代理
     const float hA = 72.f, hC = 84.f;
     const float avail  = vh - statusH - 14.f - top;
-    const float fixed  = (hA + gap) * 2.f + hC + gap;
+    const float fixed  = (hU + gap) + (hP + gap) + (hA + gap) * 2.f + hC + gap;
     float wlH = avail - fixed;
     if (wlH < 240.f) wlH = 240.f;              // 名单至少要能显示几行
     const float contentH = fixed + wlH;
@@ -1106,6 +1368,148 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
 
     g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, avail + 4.f));
     float y = top - g_setScroll;
+
+    // 0) 软件更新
+    {
+        RectF cu(pad, y, w, hU);
+        SettingsCard(g, cu);
+        Txt(g, L"软件更新", RectF(cu.X + 18.f, cu.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+        Txt(g, L"当前版本 v" TS_UI_VER_W L" · 通过 jsDelivr 检查，下载失败自动换镜像",
+            RectF(cu.X + 18.f, cu.Y + 36.f, cu.Width - 150.f, 18.f), g_fSub, g_theme->textMuted);
+
+        int ph = UpdPhaseNow();
+        bool busy = UpdBusy();
+        std::wstring uver, ulog, uerr, ustage;
+        unsigned long long usize = 0, ugot = 0;
+        UpdLock();
+        uver = g_upd.ver; ulog = g_upd.changelog; uerr = g_upd.err;
+        ustage = g_upd.stage; usize = g_upd.size; ugot = g_upd.got;
+        UpdUnlock();
+
+        RectF bu(cu.X + cu.Width - 18.f - 96.f, cu.Y + 10.f, 96.f, 30.f);
+        if (busy) {
+            DrawBtn(g, bu, ph == UP_DOWNLOADING ? L"下载中…" : L"检查中…", false);
+        } else {
+            DrawBtn(g, bu, L"检查更新", false);
+            HitAdd(bu, 60);
+        }
+
+        std::wstring mainText, detail;
+        Color mainColor = g_theme->textPri;
+        switch (ph) {
+        case UP_CHECKING:
+            mainText = L"正在检查更新…";
+            detail = ustage.empty() ? L"正在获取清单" : ustage;
+            break;
+        case UP_UPTODATE:
+            mainText = L"已是最新版本";
+            mainColor = g_theme->ok;
+            detail = L"当前 v" TS_UI_VER_W L"，无需更新";
+            break;
+        case UP_AVAIL:
+            mainText = L"发现新版本 v" + uver;
+            mainColor = g_theme->accent;
+            detail = ulog.empty() ? L"包含最新改进，建议更新" : OneLine(ulog);
+            break;
+        case UP_DOWNLOADING: {
+            mainText = L"正在下载 v" + uver;
+            int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
+            detail = ustage;
+            if (pct > 0) {
+                wchar_t b[160];
+                swprintf_s(b, L"%d%% · %s / %s", pct / 10,
+                           SizeText(ugot).c_str(), SizeText(usize).c_str());
+                detail = b;
+                if (InterlockedCompareExchange(&g_upd.mirror, 0, 0) > 0) {
+                    detail += L" · 镜像 ";
+                    detail += (wchar_t)(L'0' + InterlockedCompareExchange(&g_upd.mirror, 0, 0));
+                }
+            }
+            break;
+        }
+        case UP_READY:
+            mainText = L"下载完成，正在重启安装…";
+            mainColor = g_theme->ok;
+            detail = L"窗口会自动关闭，安装完成后重新打开";
+            break;
+        case UP_ERROR:
+            mainText = uerr.empty() ? L"更新失败" : uerr;
+            mainColor = g_theme->off;
+            detail = L"可以重试；若网络始终不通，可打开发布页手动下载";
+            break;
+        default:
+            mainText = L"尚未检查更新";
+            detail = L"每天首次启动会自动检查一次，也可以手动检查";
+            break;
+        }
+
+        Txt(g, mainText.c_str(), RectF(cu.X + 18.f, cu.Y + 60.f, cu.Width - 36.f, 24.f),
+            g_fRow, mainColor);
+        if (ph == UP_DOWNLOADING) {
+            RectF tr(cu.X + 18.f, cu.Y + 90.f, cu.Width - 36.f, 8.f);
+            FillRound(g, tr, 4.f, g_theme->track);
+            int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
+            if (pct > 0) {
+                float fw = tr.Width * (float)pct / 1000.f;
+                if (fw > 2.f) FillRound(g, RectF(tr.X, tr.Y, fw, tr.Height), 4.f, g_theme->accent);
+            }
+        }
+        Txt(g, detail.c_str(), RectF(cu.X + 18.f, cu.Y + 100.f, cu.Width - 36.f, 18.f),
+            g_fSub, g_theme->textMuted);
+
+        // 左下：始终保留手动下载入口；右下：可更新时"立即更新"，失败时"重试"
+        RectF rl(cu.X + 18.f, cu.Y + 116.f, 108.f, 30.f);
+        DrawBtn(g, rl, L"打开发布页", false);
+        HitAdd(rl, 63);
+
+        // 启动自动检查开关（HKCU 本地偏好，不影响统计）
+        bool ac = UpdAutoCheckEnabled();
+        RectF ck(cu.X + 140.f, cu.Y + 121.f, 14.f, 14.f);
+        FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
+        StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
+        RectF ckh(cu.X + 136.f, cu.Y + 114.f, 132.f, 30.f);
+        Txt(g, L"启动时自动检查", RectF(cu.X + 160.f, cu.Y + 114.f, 120.f, 30.f),
+            g_fSub, g_theme->textSec);
+        HitAdd(ckh, 66);
+        if (ph == UP_AVAIL && !busy) {
+            RectF go(cu.X + cu.Width - 18.f - 100.f, cu.Y + 116.f, 100.f, 30.f);
+            DrawBtn(g, go, L"立即更新", true);
+            HitAdd(go, 62);
+        } else if (ph == UP_ERROR && !busy) {
+            RectF rt(cu.X + cu.Width - 18.f - 100.f, cu.Y + 116.f, 100.f, 30.f);
+            DrawBtn(g, rt, L"重试", true);
+            HitAdd(rt, 61);
+        }
+        y += hU + gap;
+    }
+
+    // 0.5) 网络代理
+    {
+        RectF cp(pad, y, w, hP);
+        SettingsCard(g, cp);
+        Txt(g, L"网络代理", RectF(cp.X + 18.f, cp.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+        Txt(g, L"检查更新与下载时使用；留空直连（会沿用系统代理）。仅支持 HTTP 代理",
+            RectF(cp.X + 18.f, cp.Y + 36.f, cp.Width - 36.f, 18.f), g_fSub, g_theme->textMuted);
+
+        RectF pe(cp.X + 18.f, cp.Y + 54.f, cp.Width - 36.f - 84.f, 30.f);
+        FillRound(g, pe, 8.f, g_theme->bg);
+        StrokeRound(g, pe, 8.f, g_proxyFocus ? g_theme->accent : g_theme->cardBorder,
+                    g_proxyFocus ? 1.6f : 1.f);
+        if (g_proxyEdit.empty() && !g_proxyFocus) {
+            Txt(g, L"如 127.0.0.1:7890（留空直连）",
+                RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height), g_fRow, g_theme->textMuted);
+        } else {
+            std::wstring shown = g_proxyEdit + (g_proxyFocus ? L"|" : L"");
+            Txt(g, shown.c_str(), RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
+                g_fRow, g_theme->textPri);
+        }
+        HitAdd(pe, 64);
+
+        RectF ps(cp.X + cp.Width - 18.f - 74.f, cp.Y + 54.f, 74.f, 30.f);
+        DrawBtn(g, ps, L"保存", true);
+        HitAdd(ps, 65);
+        y += hP + gap;
+    }
 
     // 1) 统计开关
     RectF c1(pad, y, w, hA);
@@ -1650,10 +2054,32 @@ static void Paint(HWND h, HDC hdc) {
     } else if (g_view == 2) {
         PaintDetail(g, pad, w, vh);
     } else {
+    // 发现新版本：统计页顶部横幅；不打断当前视图，点"去更新"再进设置
+    float shift = 0.f;
+    if (UpdPhaseNow() == UP_AVAIL &&
+        InterlockedCompareExchange(&g_updBannerHide, 0, 0) == 0) {
+        std::wstring v;
+        UpdLock(); v = g_upd.ver; UpdUnlock();
+        RectF ban(pad, 72.f, w, 40.f);
+        FillRound(g, ban, 10.f, g_theme->accentSoft);
+        StrokeRound(g, ban, 10.f, g_theme->accent, 1.f);
+        wchar_t bt[160];
+        swprintf_s(bt, L"发现新版本 v%s，包含最新改进", v.c_str());
+        Txt(g, bt, RectF(ban.X + 14.f, ban.Y, ban.Width - 150.f, ban.Height),
+            g_fRow, g_theme->accent);
+        RectF go(ban.X + ban.Width - 12.f - 76.f, ban.Y + 7.f, 76.f, 26.f);
+        DrawBtn(g, go, L"去更新", true);
+        HitAdd(go, 70);
+        RectF cl(ban.X + ban.Width - 12.f - 76.f - 24.f, ban.Y + 7.f, 24.f, 26.f);
+        Txt(g, L"×", cl, g_fRow, g_theme->textMuted, AL_CENTER);
+        HitAdd(cl, 71);
+        shift = 48.f;
+    }
+
     // 范围 Tab：今日 / 7 天 / 30 天 / 全部（切换联动卡片、应用列表与趋势图）
     {
         const float tw = 62.f, th = 28.f, tg = 8.f;
-        const float ty = 74.f;
+        const float ty = 74.f + shift;
         for (int i = 0; i < 4; ++i) {
             RectF tb(pad + i * (tw + tg), ty, tw, th);
             DrawBtn(g, tb, kRangeName[i], g_rangeIdx == i);
@@ -1662,7 +2088,7 @@ static void Paint(HWND h, HDC hdc) {
     }
 
     // 三张卡片，按当前范围联动
-    const float cardY = 112.f, cardH = 104.f, gap = 16.f;
+    const float cardY = 112.f + shift, cardH = 104.f, gap = 16.f;
     const float cw = (w - gap * 2.f) / 3.f;
     wchar_t sub[96];
 
@@ -1767,9 +2193,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_hwnd = h;
+        g_updHwnd = h;
         ApplyDpi(h);
         // 首次 1.2s 拉数据（开窗不阻塞），之后回到 10s 自动刷新
         SetTimer(h, 1, 1200, nullptr);
+        // 启动 6s 后检查一次更新（24h 内不重复），不阻塞开窗
+        SetTimer(h, 2, 6000, nullptr);
         return 0;
 
     case WM_DPICHANGED: {
@@ -1806,8 +2235,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1) {
             LoadData();
             InvalidateRect(h, nullptr, FALSE);
-            SetTimer(h, 1, 10000, nullptr);   // 首次之后回到常规节奏
+            // 服务端没起来时 2s 后重试（更新重启后 server 可能比 UI 慢半拍），
+            // 正常后回到 10s 节奏
+            SetTimer(h, 1, g_data.serverUp ? 10000 : 2000, nullptr);
+        } else if (wp == 2) {
+            KillTimer(h, 2);
+            // 自动检查要读代理设置；服务端刚起来时可能还没就绪，最多重试 3 次
+            if (!LoadSettings() && g_autoTries < 3) {
+                ++g_autoTries;
+                SetTimer(h, 2, 5000, nullptr);
+                return 0;
+            }
+            if (UpdShouldAutoCheck()) StartCheck(false);
         }
+        return 0;
+
+    // 工作线程只投递"状态变了"，绘制仍在本线程
+    case WM_APP_UPDATE:
+        if (UpdPhaseNow() == UP_READY) UpdLaunch();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+
+    case WM_APP_UPDATE_POPUP:
+        UpdShowNetPopup();
         return 0;
 
     // 系统主题/颜色变化：重读 AppsUseLightTheme，变了就立即重绘（不重启进程）
@@ -1867,7 +2317,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         float y = (float)(short)HIWORD(lp) / g_scale;
         int id = HitTest(x, y);
         if (!id) {
-            if (g_view == 1) { g_editFocus = false; InvalidateRect(h, nullptr, FALSE); }
+            if (g_view == 1) {
+                g_editFocus = false;
+                g_proxyFocus = false;
+                InvalidateRect(h, nullptr, FALSE);
+            }
             return 0;
         }
         DoAction(id);
@@ -1877,7 +2331,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         if (wp == VK_F5) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
-        else if (wp == VK_RETURN && g_view == 1 && g_retEditFocus) {
+        else if (wp == VK_RETURN && g_view == 1 && g_proxyFocus) {
+            DoAction(65);
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_ESCAPE && g_proxyFocus) {
+            g_proxyFocus = false;
+            g_proxyEdit = g_set.proxy;
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_RETURN && g_view == 1 && g_retEditFocus) {
             DoAction(25);
             InvalidateRect(h, nullptr, FALSE);
         } else if (wp == VK_ESCAPE && g_retEditFocus) {
@@ -1896,6 +2357,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CHAR:
+        if (g_view == 1 && g_proxyFocus) {
+            if (wp == 8) {
+                if (!g_proxyEdit.empty()) g_proxyEdit.pop_back();
+            } else if (wp >= 32 && wp < 127 && g_proxyEdit.size() < 64) {
+                g_proxyEdit.push_back((wchar_t)wp);
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         if (g_view == 1 && g_retEditFocus) {
             if (wp == 8) {
                 if (!g_retEdit.empty()) g_retEdit.pop_back();
@@ -1937,6 +2407,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         SaveWinPos(h);
         KillTimer(h, 1);
+        KillTimer(h, 2);
+        g_updHwnd = nullptr;
         PostQuitMessage(0);
         return 0;
     }
@@ -1946,6 +2418,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);   // PortAlive 用裸 socket
+
+    // 更新状态机：线程与绘制共享 g_upd，先建锁再开窗
+    InitializeCriticalSection(&g_updCs);
+    g_updCsInit = true;
+    g_upd.pageUrl = TS_RELEASE_PAGE;
+    CleanUpdateLeftovers();
 
     // 单实例：已有窗口就提到前台。互斥体随进程退出释放。
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\TypeStat.UI");

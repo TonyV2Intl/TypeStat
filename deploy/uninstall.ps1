@@ -37,7 +37,7 @@ if (Test-Path -LiteralPath $loader) {
     Start-Sleep -Milliseconds 800
 }
 $killed = 0
-foreach ($name in @('TypeStatLoader', 'TypeStatServer', 'TypeStatUI')) {
+foreach ($name in @('TypeStatLoader', 'TypeStatServer', 'TypeStatUI', 'TypeStatUpdater')) {
     foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
         $path = $null
         try { $path = $p.Path } catch { }

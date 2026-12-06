@@ -18,7 +18,7 @@
       -Force               覆盖正在被占用的文件（通常无效，仅在文件未被加载时有用）
 
     说明：
-      * 四个文件必须放在同一目录：Loader / Server / UI / Core.dll
+      * 五个文件必须放在同一目录：Loader / Server / UI / Core.dll / Updater.exe
       * 数据目录固定 %ProgramData%\TypeStat，卸载默认保留
       * 安装/升级前会先停掉旧实例；若 DLL 被 Chrome/Word 等宿主加载，
         会提示先关闭这些应用（DLL 驻留到宿主退出，这是设计约束）
@@ -65,7 +65,7 @@ function Test-FileLocked([string]$Path) {
 
 function Get-OurProcesses([string]$Dir) {
     $result = @()
-    foreach ($name in @('TypeStatLoader', 'TypeStatServer', 'TypeStatUI')) {
+    foreach ($name in @('TypeStatLoader', 'TypeStatServer', 'TypeStatUI', 'TypeStatUpdater')) {
         foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
             $path = $null
             try { $path = $p.Path } catch { }
@@ -125,14 +125,14 @@ if (-not $isAdmin) { Write-Host "    当前为普通权限安装（管理员运�
 Write-Step "检查安装包"
 $src = Join-Path $PSScriptRoot 'payload'
 if (-not (Test-Path -LiteralPath $src)) { $src = $PSScriptRoot }   # 直接放在脚本旁边也支持
-$payload = @('TypeStatLoader.exe', 'TypeStatServer.exe', 'TypeStatUI.exe', 'TypeStatCore.dll')
+$payload = @('TypeStatLoader.exe', 'TypeStatServer.exe', 'TypeStatUI.exe', 'TypeStatCore.dll', 'TypeStatUpdater.exe')
 foreach ($f in $payload) {
     if (-not (Test-Path -LiteralPath (Join-Path $src $f))) {
         Write-Err2 "安装包缺少 $f（期望在 $src）"
         exit 1
     }
 }
-Write-Ok "安装包完整（4 个二进制）"
+Write-Ok "安装包完整（5 个二进制）"
 
 # 3. 停止旧实例
 Write-Step "停止正在运行的旧实例"

@@ -32,7 +32,7 @@ Write-Host "TypeStat 自检  $InstallDir" -ForegroundColor White
 Write-Host "----------------------------------------" -ForegroundColor DarkGray
 
 # 1. 文件
-$files = @('TypeStatLoader.exe', 'TypeStatServer.exe', 'TypeStatUI.exe', 'TypeStatCore.dll')
+$files = @('TypeStatLoader.exe', 'TypeStatServer.exe', 'TypeStatUI.exe', 'TypeStatCore.dll', 'TypeStatUpdater.exe')
 $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $InstallDir $_)) })
 if ($missing.Count -eq 0) { Item-Ok "程序文件齐全" }
 else { Item-Fail ("缺少文件：" + ($missing -join ', ')) }
@@ -123,9 +123,9 @@ foreach ($f in $files) {
 if ($signed -eq 0) {
     Item-Warn "文件未签名（内测可接受；发版必须签）"
 } elseif ($signed -eq $files.Count) {
-    Item-Ok "4 个文件签名有效"
+    Item-Ok "$($files.Count) 个文件签名有效"
 } else {
-    Item-Warn "只有 $signed/4 个文件签名有效"
+    Item-Warn "只有 $signed/$($files.Count) 个文件签名有效"
 }
 
 Write-Host "----------------------------------------" -ForegroundColor DarkGray

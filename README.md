@@ -2,7 +2,7 @@
 
 > 一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
 >
-> 当前版本 **v0.4.0（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
+> 当前版本 **v0.5.0（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
 
 采集走 TSF（Text Services Framework），在输入法把文字送进编辑框的那一刻记一个字符数。
 事件按 40 字节定长追加到本地文件，由单独的聚合进程入库（SQLite），界面只读本机 HTTP 接口。
@@ -18,8 +18,9 @@
 | 趋势图 | 数据点 ≤ 16 天用柱状图，> 16 天自动转折线；悬停显示「某月某日：N 字」 |
 | 外观 | 跟随系统浅色 / 深色，切换即时生效；窗口位置与大小记忆（会校验是否在当前屏幕内） |
 | 白名单 | 默认 Chrome / Edge / 记事本 / Word，托盘菜单可添加当前应用 |
-| 设置页 | 白名单管理、数据保留期、开机自启、暂停 / 恢复，全部走本机 HTTP 接口（带 token） |
+| 设置页 | 白名单管理、新应用处理模式、数据保留期、开机自启、暂停 / 恢复、网络代理、软件更新，全部走本机 HTTP 接口（带 token） |
 | 密码框排除 | Chrome / Edge 可识别键盘禁用状态并跳过；Word 密码框收不到事件 |
+| 自动更新 | 设置页检查 jsDelivr 上的 `latest.json`；GitHub 直连 5 秒无响应自动换镜像；SHA-256 校验后由独立 updater 原子替换并重启 |
 | 部署 | 静默安装、自检、卸载脚本，支持开机自启（普通权限或计划任务） |
 
 界面为原生 Win32 + GDI+ 绘制，已适配 Per-Monitor V2 高 DPI。
@@ -41,7 +42,8 @@
 
 - 不保存任何字符内容、按键序列、剪贴板
 - 不读窗口标题、不读输入法词库、不截屏
-- 不联网：聚合服务只监听 `127.0.0.1` 的随机端口，不上传任何数据
+- 统计不联网：聚合服务只监听 `127.0.0.1` 的随机端口，不上传任何统计数据
+- 唯一的外网请求是检查更新：读取 jsDelivr / GitHub 上的 `latest.json`、下载安装包；请求只带 User-Agent，不带机器码、账号或统计结果。可在设置页关闭"启动时自动检查"。
 
 **密码框**
 
@@ -62,10 +64,14 @@
 3. **依赖输入法行为**。目前只对微软拼音做过逐字对账；换输入法（尤其是五笔、双拼、第三方输入法）后组合时序可能不同，需要重新核对。
 4. **加载器权限必须 ≥ 宿主**。用管理员权限跑的 Word / Chrome 不会被统计，除非加载器也以管理员启动（`install.ps1 -AutoStartElevated`）。
 5. **单用户单会话**。两个账号同时登录会各起一个聚合进程、共用一份数据库，可能重复计数。
-6. **只统计白名单里的程序**。默认 4 个，可在 `config.ini` 增删，或用托盘菜单添加当前应用。
+6. **默认只统计白名单里的程序**（`notify` 模式）。名单可在 `config.ini` 或设置页增删；改成 `auto` 则所有应用都统计，`off` 则只统计名单。
 7. **未签名**。首次运行会触发 SmartScreen 提示；SAC 强制模式下会被直接拦截，处理办法见下一节。
 8. **DLL 会驻留在宿主进程里**，直到宿主退出。正常 `--stop` 会让它随钩子卸载，加载器被强杀时才会残留。
 9. **正式版 Windows 11 验证未完成**。目前只在 22624.1680（Insider Beta）上测过，23H2 / 24H2 正式版待补。
+10. **自动更新只支持 HTTP 代理**（`host:port`）。WinHTTP 不支持 SOCKS，填 SOCKS 地址会被设置页拒绝。
+11. **jsDelivr 的 `@main` 有缓存**，发布后最长约 12 小时才全网可见；检查失败时会自动回落到 GitHub raw。
+12. **已注入的 `TypeStatCore.dll` 要等宿主进程重启才换新**。EXE 与磁盘上的 DLL 立即更新，已打开的 Chrome / Word 继续用内存里的旧 DLL，不影响计数，重启宿主后生效。
+13. **装到 `Program Files` 需要管理员权限才能自动更新**；默认安装目录在当前用户目录，不需要提权。
 
 完整清单（含证据边界与验证覆盖）见 [`docs/known-limitations.md`](docs/known-limitations.md)。
 
@@ -73,7 +79,7 @@
 
 ## 未签名与 SAC
 
-本工具**未签名**。四个二进制（Loader / Server / UI / Core.dll）都没有 Authenticode 签名，可以用 `Get-AuthenticodeSignature` 验证，结果是 `NotSigned`。
+本工具**未签名**。五个二进制（Loader / Server / UI / Core.dll / Updater.exe）都没有 Authenticode 签名，可以用 `Get-AuthenticodeSignature` 验证，结果是 `NotSigned`。
 
 **Windows 11 SAC（智能应用控制）强制模式会拦截未签名程序**，这是 SAC 的设计行为，不是本工具的缺陷。如遇拦截：
 
@@ -95,9 +101,40 @@ SAC 没有针对单个应用的放行例外，所以「关掉」是唯一可行�
 
 ---
 
+## 自动更新
+
+更新分三段，任何一段失败都不会破坏已安装版本：
+
+1. **检查**：读仓库根目录的 `latest.json`（`version` / `download_url` / `changelog` / `sha256` / `size`）。
+   顺序是 jsDelivr → `raw.githubusercontent.com` → `ghproxy.com` 前缀，不访问 `api.github.com`。
+2. **下载**：先直连 `download_url`。5 秒连不上、8 秒没有数据或中途断流，就依次换
+   `ghproxy.com` / `gh-proxy.com` / `ghfast.top` 前缀重试。每次下载完立即比 `size` 与 SHA-256，
+   不一致就删掉重来（校验失败也会继续换下一个镜像）。
+3. **替换**：UI 启动 `TypeStatUpdater.exe` 后立即退出；updater 等 Loader / Server / UI 全部退出，
+   把旧文件改名为 `*.old.<pid>`、新文件改名到位，失败逐项回滚。`TypeStatCore.dll` 即使被宿主
+   加载也能这样替换（Windows 允许重命名已映射的映像，不允许删除），随后拉起新版 Loader 和 UI。
+
+**代理**：设置页「网络代理」填 `127.0.0.1:7890` 这类 HTTP 代理即可，留空直连（沿用系统代理）。
+代理只用于更新请求，统计服务仍然只走回环。
+
+**兜底**：连不上更新服务器时，设置页会给出错误和「打开发布页」按钮，并弹窗询问是否打开
+GitHub Releases 手动下载；任何失败都可以重试。
+
+### 发布新版本时
+
+1. 改 `TS_SERVER_VER` / `TS_UI_VER` / `TS_UPD_VER`，构建并用 `deploy/package.sh` 出包；
+2. 在 GitHub 创建 Release，上传 `TypeStat-<ver>-win64.zip`；
+3. 用 `sha256sum` 和文件大小更新根目录 `latest.json`（`version` 必须是新版本号）；
+4. 推送 `main`。jsDelivr 最长缓存 12 小时，急的话可以在 jsDelivr 控制台 purge，或等 GitHub raw 回落生效；
+5. 老版本客户端下一次自动检查（每天一次）或手动点「检查更新」时就能看到。
+
+`latest.json` 里只放 GitHub Releases 的下载地址，更新器会拒绝其他域名（本机回环地址仅用于测试）。
+
+---
+
 ## 安装
 
-从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.4.0-win64.zip`，解压后执行：
+从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.0-win64.zip`，解压后执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
@@ -108,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
 - 自定义目录：加 `-InstallDir "D:\Apps\TypeStat"`
 - 安装完会自动自检，托盘出现图标即成功
 
-升级：停掉旧实例后重跑同一个 `install.ps1`。若提示文件被占用，先关闭 Chrome / Word 等宿主再装。
+升级：v0.5 起可以直接在设置页「软件更新」里检查并安装，不需要手动覆盖；也可以停掉旧实例后重跑同一个 `install.ps1`。若提示文件被占用，先关闭 Chrome / Word 等宿主再装。
 
 ## 卸载
 
@@ -132,8 +169,8 @@ pip3 install ziglang          # 提供 zig
 deploy/package.sh             # 生成 dist/TypeStat-<ver>-win64.zip
 ```
 
-五个步骤：SQLite amalgamation → 核心 DLL → 加载器 → 聚合服务 → 统计界面。
-`package.sh` 会检查 4 个二进制的 PE 安全目录，带任何 Authenticode 签名（包括测试证书）都会拒绝打包。
+六个步骤：SQLite amalgamation + miniz → 核心 DLL → 加载器 → 聚合服务 → 更新器 → 统计界面。
+`package.sh` 会检查 5 个二进制的 PE 安全目录，带任何 Authenticode 签名（包括测试证书）都会拒绝打包。
 
 ---
 
@@ -153,6 +190,7 @@ docs/         各阶段报告（Markdown）
 | 组件 | 版本 | 许可证 | 说明 |
 |---|---|---|---|
 | SQLite amalgamation | 3.46.1 | Public Domain | 直接编入聚合服务，未修改源码 |
+| miniz | 3.0.2 | MIT | 单文件 zip 读取，编入 updater，未修改源码（`src/third_party/miniz/`） |
 
 其余代码（TSF 封装、加载器、服务端、界面、脚本）均为本项目自写，未从其他开源项目拷贝。
 COM / TSF 的接口声明按 Windows SDK 头文件书写，属于 API 使用，不构成代码复制。

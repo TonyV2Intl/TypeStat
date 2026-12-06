@@ -100,8 +100,10 @@ static void WriteDefaultConfig() {
     const char* def =
         "# TypeStat 配置\r\n"
         "# newapp: auto=自动统计所有应用 / notify=新应用提醒 / off=仅统计名单\r\n"
+        "# proxy:  检查更新用的 HTTP 代理，如 127.0.0.1:7890；留空直连\r\n"
         "[general]\r\n"
         "newapp=notify\r\n"
+        "proxy=\r\n"
         "\r\n"
         "# 一行一个 exe 名，不区分大小写\r\n"
         "[whitelist]\r\n"

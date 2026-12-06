@@ -31,7 +31,7 @@
 #include "common.h"
 #include "sqlite3.h"
 
-#define TS_SERVER_VER "0.4.0"
+#define TS_SERVER_VER "0.5.0"
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------
@@ -655,11 +655,14 @@ static bool NewAppModeValid(const std::string& m) {
     return false;
 }
 
-static std::string ConfigReadNewApp() {
+// 读 [general] 段：newapp 与 proxy 一起取，避免同一文件读两遍
+static void ConfigReadGeneral(std::string& mode, std::string& proxy) {
+    mode = "notify";
+    proxy.clear();
     wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return "notify";
+    if (h == INVALID_HANDLE_VALUE) return;
     char buf[8192] = {0};
     DWORD got = 0;
     ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
@@ -667,7 +670,6 @@ static std::string ConfigReadNewApp() {
 
     std::string all(buf, got), cur;
     bool inGeneral = false;
-    std::string mode = "notify";
     for (size_t i = 0; i <= all.size(); ++i) {
         char c = (i < all.size()) ? all[i] : '\n';
         if (c == '\r') continue;
@@ -686,16 +688,56 @@ static std::string ConfigReadNewApp() {
         while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
         for (auto& ch : k) ch = (char)tolower((unsigned char)ch);
         if (k == "newapp" && NewAppModeValid(v)) mode = v;
+        else if (k == "proxy") proxy = v;
     }
+}
+
+static std::string ConfigReadNewApp() {
+    std::string mode, proxy;
+    ConfigReadGeneral(mode, proxy);
     return mode;
 }
 
-static bool ConfigWrite(const std::vector<std::string>& list, const std::string& newapp) {
+static std::string ConfigReadProxy() {
+    std::string mode, proxy;
+    ConfigReadGeneral(mode, proxy);
+    return proxy;
+}
+
+// 代理地址只接受 host:port（可选 http:// 前缀）。WinHTTP 不支持 SOCKS，
+// 这里不装作支持：填 socks 会在设置页被明确拒绝。
+static bool CleanProxy(std::string& s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(0, 1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (s.empty()) return true;
+    if (s.size() > 64) return false;
+    if (s.rfind("http://", 0) == 0) s.erase(0, 7);
+    if (s.find("://") != std::string::npos) return false;
+    if (s.find('/') != std::string::npos || s.find('@') != std::string::npos) return false;
+
+    size_t colon = s.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= s.size()) return false;
+    int port = atoi(s.c_str() + colon + 1);
+    if (port < 1 || port > 65535) return false;
+    for (size_t i = 0; i < colon; ++i) {
+        char c = s[i];
+        bool okc = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                   c == '_' || c == '[' || c == ']';
+        if (!okc) return false;
+    }
+    return true;
+}
+
+static bool ConfigWrite(const std::vector<std::string>& list, const std::string& newapp,
+                        const std::string& proxy) {
     wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     std::string s = "# TypeStat 配置\r\n"
                     "# newapp: auto=自动统计所有应用 / notify=新应用提醒 / off=仅统计名单\r\n"
+                    "# proxy:  检查更新用的 HTTP 代理，如 127.0.0.1:7890；留空直连\r\n"
                     "[general]\r\n"
                     "newapp=" + newapp + "\r\n"
+                    "proxy=" + proxy + "\r\n"
                     "\r\n"
                     "# 一行一个 exe 名，不区分大小写；在设置页修改后立即生效\r\n"
                     "[whitelist]\r\n";
@@ -713,13 +755,19 @@ static bool ConfigWrite(const std::vector<std::string>& list, const std::string&
 }
 
 static bool ConfigWriteList(const std::vector<std::string>& list) {
-    return ConfigWrite(list, ConfigReadNewApp());
+    return ConfigWrite(list, ConfigReadNewApp(), ConfigReadProxy());
 }
 
 static bool ConfigWriteNewApp(const std::string& mode) {
     std::vector<std::string> wl;
     ConfigReadList(wl);
-    return ConfigWrite(wl, mode);
+    return ConfigWrite(wl, mode, ConfigReadProxy());
+}
+
+static bool ConfigWriteProxy(const std::string& proxy) {
+    std::vector<std::string> wl;
+    ConfigReadList(wl);
+    return ConfigWrite(wl, ConfigReadNewApp(), proxy);
 }
 
 // 白名单字符集：小写字母、数字、点、下划线、连字符；必须短于事件里的 12 字节
@@ -857,11 +905,13 @@ static std::string SettingsJson() {
     ConfigReadList(wl);
     const char* mode = AutostartMode();
     std::string newapp = ConfigReadNewApp();
+    std::string proxy = ConfigReadProxy();
     std::string s;
     Appendf(s, "{\"ok\":true,\"paused\":%s,\"retention_days\":%d,"
-               "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"newapp\":\"%s\",\"whitelist\":[",
+               "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"newapp\":\"%s\","
+               "\"proxy\":\"%s\",\"whitelist\":[",
             PausedNow() ? "true" : "false", RetentionDays(),
-            strcmp(mode, "none") ? "true" : "false", mode, newapp.c_str());
+            strcmp(mode, "none") ? "true" : "false", mode, newapp.c_str(), proxy.c_str());
     for (size_t i = 0; i < wl.size(); ++i)
         Appendf(s, "%s\"%s\"", i ? "," : "", wl[i].c_str());
     Appendf(s, "]}");
@@ -1064,6 +1114,29 @@ static void HandleClient(SOCKET c) {
             HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, TS_RELOAD_EVENT);
             if (ev) { SetEvent(ev); CloseHandle(ev); }
             Log("newapp mode=%s", mode.c_str());
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/proxy") {
+            std::string proxy;
+            if (!JsonStrField(body, "proxy", proxy)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"need proxy\"}");
+                return;
+            }
+            if (!CleanProxy(proxy)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"proxy must be host:port\"}");
+                return;
+            }
+            bool ok = ConfigWriteProxy(proxy);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            if (!ok) {
+                Respond(c, 500, "{\"ok\":false,\"error\":\"write config failed\"}");
+                return;
+            }
+            Log("proxy=%s", proxy.empty() ? "(none)" : proxy.c_str());
             Respond(c, 200, SettingsJson());
             return;
         }
