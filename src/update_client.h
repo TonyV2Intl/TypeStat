@@ -50,11 +50,53 @@ inline std::wstring TsLower(std::wstring s) {
     return s;
 }
 
+// WinHttpOpen 的代理参数只认 host:port（或 http=host:port;https=...），
+// 这里统一去掉 scheme 和尾部斜杠。
 inline std::wstring TsNormalizeProxy(const std::wstring& p) {
     std::wstring t = TsTrimW(p);
     if (t.empty()) return t;
-    if (t.find(L"://") == std::wstring::npos) t = L"http://" + t;
+    if (t.rfind(L"http://", 0) == 0) t = t.substr(7);
+    else if (t.rfind(L"https://", 0) == 0) t = t.substr(8);
+    while (!t.empty() && (t.back() == L'/' || t.back() == L' ' || t.back() == L'\t')) t.pop_back();
     return t;
+}
+
+// 读取 IE / 系统代理（Clash、v2ray 等开启"系统代理"后写的就是这里）。
+// WinHTTP 的 DEFAULT_PROXY 读的是机器级 WinHttpSettings，不是用户级 IE 设置，
+// 所以必须显式取一次，否则用户明明开着代理，更新请求仍然直连被墙。
+inline std::wstring TsSystemProxy() {
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG cfg;
+    ZeroMemory(&cfg, sizeof(cfg));
+    std::wstring out;
+    if (WinHttpGetIEProxyConfigForCurrentUser(&cfg)) {
+        if (cfg.lpszProxy) {
+            std::wstring s = TsTrimW(cfg.lpszProxy);
+            // 可能是 "host:port"，也可能是 "http=host:port;https=host:port"
+            if (s.find(L'=') != std::wstring::npos) {
+                std::wstring pick;
+                size_t i = 0;
+                while (i < s.size()) {
+                    size_t j = s.find(L';', i);
+                    std::wstring item = s.substr(i, j == std::wstring::npos ? std::wstring::npos : j - i);
+                    size_t eq = item.find(L'=');
+                    if (eq != std::wstring::npos) {
+                        std::wstring key = TsLower(TsTrimW(item.substr(0, eq)));
+                        std::wstring val = TsTrimW(item.substr(eq + 1));
+                        if (!val.empty() && (key == L"http" || key == L"https")) { pick = val; break; }
+                    }
+                    if (j == std::wstring::npos) break;
+                    i = j + 1;
+                }
+                if (!pick.empty()) out = pick;
+            } else if (!s.empty() && s.find(L' ') == std::wstring::npos) {
+                out = s;
+            }
+        }
+        if (cfg.lpszProxy) GlobalFree(cfg.lpszProxy);
+        if (cfg.lpszProxyBypass) GlobalFree(cfg.lpszProxyBypass);
+        if (cfg.lpszAutoConfigUrl) GlobalFree(cfg.lpszAutoConfigUrl);
+    }
+    return TsNormalizeProxy(out);
 }
 
 inline bool TsIsHex64(const std::wstring& s) {
@@ -135,6 +177,13 @@ inline bool TsIsTrustedDownloadUrl(const std::wstring& url) {
 inline HINTERNET TsHttpOpen(const wchar_t* ua, const std::wstring& proxy,
                             DWORD connectMs, DWORD recvMs, DWORD sendMs) {
     std::wstring px = TsNormalizeProxy(proxy);
+    if (px.empty()) {
+        px = TsSystemProxy();
+        if (!px.empty()) {
+            static bool logged = false;      // 每次运行只记一次，别刷日志
+            if (!logged) { logged = true; TsUpdateLog("using system proxy: %s", TsNarrow(px).c_str()); }
+        }
+    }
     HINTERNET ses = WinHttpOpen(
         ua,
         px.empty() ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY : WINHTTP_ACCESS_TYPE_NAMED_PROXY,
@@ -333,20 +382,28 @@ inline std::wstring TsManifestOverride() {
 struct TsChannel {
     std::wstring name;
     std::wstring url;
+    DWORD conn = 4000;
+    DWORD recv = 6000;
 };
 
+// 清单通道：优先国内可用的 GitHub 代理，jsDelivr 放后面（国内经常被 RST）。
+// 每个通道都只读几百字节，超时压短一点，整体不要拖太久。
 inline void TsBuildChannels(std::vector<TsChannel>& out) {
     out.clear();
     std::wstring ov = TsManifestOverride();
     if (!ov.empty()) {
-        out.push_back({L"自定义", ov});
+        out.push_back({L"自定义", ov, 5000, 6000});
         return;
     }
-    std::wstring jsd = L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json";
     std::wstring raw = L"https://raw.githubusercontent.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json";
-    out.push_back({L"jsDelivr", jsd});
-    out.push_back({L"GitHub", raw});
-    out.push_back({L"镜像", L"https://ghproxy.com/" + raw});
+    out.push_back({L"ghfast",      L"https://ghfast.top/" + raw, 4000, 6000});
+    out.push_back({L"gh-proxy",    L"https://gh-proxy.com/" + raw, 4000, 6000});
+    out.push_back({L"ghproxy.net", L"https://ghproxy.net/" + raw, 4000, 6000});
+    out.push_back({L"gh.llkk",     L"https://gh.llkk.cc/" + raw, 4000, 6000});
+    out.push_back({L"gitmirror",   L"https://raw.gitmirror.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json", 4000, 6000});
+    out.push_back({L"jsDelivr",    L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json", 5000, 6000});
+    out.push_back({L"fastly",      L"https://fastly.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json", 5000, 6000});
+    out.push_back({L"GitHub",      raw, 5000, 6000});
 }
 
 inline bool TsParseManifest(const std::string& body, TsUpdateInfo& info, std::wstring& err) {
@@ -410,9 +467,7 @@ inline bool TsFetchLatest(const std::wstring& proxy, const wchar_t* ua,
         stage = L"正在连接 " + c.name + L"…";
         std::string body;
         TsHttpResult r;
-        DWORD conn = (c.name == L"镜像") ? 8000 : 5000;
-        DWORD recv = (c.name == L"镜像") ? 10000 : 6000;
-        if (TsHttpGet(c.url, proxy, ua, conn, recv, body, r)) {
+        if (TsHttpGet(c.url, proxy, ua, c.conn, c.recv, body, r)) {
             if (TsParseManifest(body, info, err)) {
                 channelUsed = c.name;
                 netFail = false;
@@ -428,7 +483,9 @@ inline bool TsFetchLatest(const std::wstring& proxy, const wchar_t* ua,
                     TsNarrow(r.err).c_str());
     }
     netFail = !anyHttp;
-    err = lastErr.empty() ? L"没有可用的更新通道" : lastErr;
+    // 只展示最后一个通道会让人误以为"只有它坏了"，改成汇总
+    err = L"更新通道均不可用";
+    if (!lastErr.empty()) err += L"（" + lastErr + L"）";
     return false;
 }
 
@@ -484,24 +541,28 @@ inline bool TsDownloadPackage(const TsUpdateInfo& info, const std::wstring& prox
     DeleteFileW(part.c_str());
     DeleteFileW(base.c_str());
 
+    // 直连失败后的镜像前缀（2026 年仍可用的几个）
     static const wchar_t* kMirrors[] = {
-        L"https://ghproxy.com/",
-        L"https://gh-proxy.com/",
         L"https://ghfast.top/",
+        L"https://gh-proxy.com/",
+        L"https://ghproxy.net/",
+        L"https://gh.llkk.cc/",
+        L"https://hub.gitmirror.com/",
     };
+    const int kMirrorCount = (int)(sizeof(kMirrors) / sizeof(kMirrors[0]));
 
     bool anyHttp = false;
     std::wstring lastErr = L"下载失败";
     std::wstring validationErr;   // 校验类错误更能说明问题，优先展示
     bool ok = false;
 
-    for (int attempt = 0; attempt < 4 && !ok; ++attempt) {
+    for (int attempt = 0; attempt <= kMirrorCount && !ok; ++attempt) {
         std::wstring url;
         DWORD conn = 5000, recv = 8000;
         if (attempt == 0) {
             url = info.url;
         } else {
-            url = std::wstring(kMirrors[attempt - 1]) + info.url;
+            url = std::wstring(kMirrors[attempt - 1]) + info.url;   // attempt-1 从 0 开始
             conn = 10000;
             recv = 20000;
         }
