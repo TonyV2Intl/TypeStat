@@ -74,6 +74,19 @@ static int      g_failN = 0;
 static void Log(const char* fmt, ...) {
     wchar_t path[MAX_PATH];
     swprintf_s(path, MAX_PATH, L"%s\\loader.log", g_dir);
+    // 500KB 轮转一次：长时间运行 + 反复挂载失败时日志可能很大，别让它无限长
+    static DWORD lastRotate = 0;
+    DWORD nowTick = GetTickCount();
+    if (nowTick - lastRotate > 60000) {
+        lastRotate = nowTick;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 500u * 1024u) {
+            wchar_t old[MAX_PATH + 8];
+            swprintf_s(old, MAX_PATH + 8, L"%s.1", path);
+            MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -243,16 +256,21 @@ static bool ExeNameOf(DWORD pid, char* out, size_t cch) {
     return true;
 }
 
-struct TidAcc { DWORD pid; DWORD tids[32]; int n; };
+struct TidAcc { DWORD pid; DWORD tids[8]; int n; };
 
-// 只收集"拥有窗口的线程"——这是 UI 线程的可靠标志，避免把钩子装到工作线程上
+// 只收集"拥有可见顶层窗口"的线程——这是 UI 线程的可靠标志。
+// 必须过滤隐藏窗口：Chrome / Edge 有大量隐藏的消息窗口，把它们的工作线程
+// 也挂上 TSF 会拖慢浏览器，甚至让浏览器在 26H2 上崩溃。
+// 每个进程最多 4 个线程，避免一个浏览器占满整张钩子表。
 static BOOL CALLBACK CollectTidProc(HWND h, LPARAM lp) {
     TidAcc* a = (TidAcc*)lp;
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetAncestor(h, GA_ROOT) != h) return TRUE;
     DWORD pid = 0;
     DWORD tid = GetWindowThreadProcessId(h, &pid);
     if (pid != a->pid || !tid) return TRUE;
     for (int i = 0; i < a->n; ++i) if (a->tids[i] == tid) return TRUE;
-    if (a->n < 32) a->tids[a->n++] = tid;
+    if (a->n < 4) a->tids[a->n++] = tid;
     return TRUE;
 }
 
@@ -283,6 +301,13 @@ static bool AlreadyHooked(DWORD pid, DWORD tid) {
 
 static void HookPid(DWORD pid) {
     if (!g_enabled || !g_hDll) return;
+
+    // 同一进程最多 4 个线程钩子；其余窗口线程共享同一个 UI 消息队列，
+    // 挂多了只会放大崩溃面。
+    int mine = 0;
+    for (int i = 0; i < g_hookCount; ++i)
+        if (g_hooks[i].pid == pid) ++mine;
+    if (mine >= 4) return;
 
     TidAcc acc;
     acc.pid = pid; acc.n = 0;
@@ -321,6 +346,29 @@ static void UnhookAll() {
     }
     Log("unhooked %d thread(s)", g_hookCount);
     g_hookCount = 0;
+}
+
+// 目标进程退出后 HHOOK 仍然占着表项；定期清掉，避免长时间运行后钩子表满。
+static void PruneHooks() {
+    int w = 0, dropped = 0;
+    for (int i = 0; i < g_hookCount; ++i) {
+        bool dead = false;
+        HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, g_hooks[i].pid);
+        if (p) {
+            if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) dead = true;
+            CloseHandle(p);
+        }
+        if (dead) {
+            if (g_hooks[i].hook) UnhookWindowsHookEx(g_hooks[i].hook);
+            ++dropped;
+        } else {
+            g_hooks[w++] = g_hooks[i];
+        }
+    }
+    if (dropped) {
+        g_hookCount = w;
+        Log("pruned %d dead hook(s), %d left", dropped, g_hookCount);
+    }
 }
 
 // 设置页改了白名单后：重读配置，把新加入的应用补挂上（移除的靠共享内存即时生效）
@@ -457,6 +505,16 @@ static bool IsShellNoise(const char* app) {
 
 static void HandleForeground(HWND hwnd) {
     if (!hwnd) return;
+
+    // 300ms 轮询下同一个窗口会被反复看到。窗口没变就不重复 EnumWindows/
+    // 装钩子；800ms 后再试一次，兼顾"应用刚启动窗口还没建出来"的竞态。
+    static HWND lastFg = nullptr;
+    static DWORD lastTick = 0;
+    DWORD now = GetTickCount();
+    if (hwnd == lastFg && now - lastTick < 800) return;
+    lastFg = hwnd;
+    lastTick = now;
+
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid || pid == GetCurrentProcessId()) return;
@@ -675,6 +733,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_evtReload && WaitForSingleObject(g_evtReload, 0) == WAIT_OBJECT_0) {
                 ReloadConfig();
             }
+            static int pollTick = 0;
+            if (++pollTick >= 10) {          // 约 3 秒一次
+                pollTick = 0;
+                PruneHooks();
+            }
             HandleForeground(GetForegroundWindow());
         }
         return 0;
@@ -779,20 +842,6 @@ int main(int argc, char** argv) {
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                     [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
                         HandleForeground(hwnd);
-                    }, 0, 0, WINEVENT_OUTOFCONTEXT);
-
-    // 窗口创建/显示：应用刚启动时前台事件可能早于窗口创建，导致 EnumWindows 找不到线程。
-    // 直接监听白名单进程的顶层窗口创建，窗口一出现就挂，消除这个竞态。
-    SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, nullptr,
-                    [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObj, LONG idChild, DWORD, DWORD) {
-                        if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF) return;
-                        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
-                        DWORD pid = 0;
-                        GetWindowThreadProcessId(hwnd, &pid);
-                        if (!pid) return;
-                        char app[64];
-                        if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
-                        if (ShouldHook(app)) HookPid(pid);
                     }, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     StartServer();

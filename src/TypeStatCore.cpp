@@ -517,11 +517,25 @@ static ThreadState* GetSlot() {
 }
 
 // ---------- 导出：钩子入口 ----------
-// WH_GETMESSAGE 的回调本身就在目标 UI 线程执行，所以这里直接建 TSF 会话。
+// 不在钩子里直接建 TSF 会话：Chrome/Word 的 UI 线程可能正处在自己的锁或
+// 窗口创建过程中，在钩子里做 CoCreateInstance/Activate 会卡住它（26H2 上
+// 表现为浏览器卡死、闪退）。改成挂一个线程定时器，等这条消息处理完、
+// 回到消息循环后再初始化。
+static void CALLBACK TSInitTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
+    if (ts && ts->state == 1) InitOnUIThread(ts);
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK TypeStatHookProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         ThreadState* ts = GetSlot();
-        if (ts && ts->state == 0) InitOnUIThread(ts);
+        if (ts && ts->state == 0) {
+            ts->state = 1;                 // 先占住，避免同一线程重复排队
+            // nIDEvent=0：由系统分配唯一 ID，避免和宿主自己的定时器撞号
+            if (!SetTimer(nullptr, 0, 1, TSInitTimer))
+                InitOnUIThread(ts);        // 极老系统/无消息循环时退回同步初始化
+        }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }

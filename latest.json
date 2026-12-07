@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.0/TypeStat-0.5.0-win64.zip",
-  "changelog": "新增应用内自动更新：多通道检查版本、直连失败自动换镜像、下载后校验完整性、原子替换并自动重启。设置页新增网络代理；支持新应用三模式、开机自启开关与自定义数据保留期。",
-  "sha256": "e49d2c1b7db25865eaa9f7c3eb38b1251d1ecd35f8d7a6911472344a5c28783e",
-  "size": 1699046,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.0"
+  "version": "0.5.1",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.1/TypeStat-0.5.1-win64.zip",
+  "changelog": "修复高 DPI（200% 缩放）下设置页只占半屏、内容显示不全；窗口位置按 DPI 还原，最小尺寸不再超出屏幕。收紧注入范围：只挂可见窗口线程、单进程最多 4 个，移除全系统窗口事件监听，TSF 初始化移出消息钩子，降低对浏览器与系统的影响。",
+  "sha256": "96c50bf5ffa7f5140322797b3a57b4bbb683d3911f3adb1aec6c321f9f9275dc",
+  "size": 1700701,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.1"
 }
