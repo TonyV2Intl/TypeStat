@@ -2,7 +2,7 @@
   "version": "0.5.3",
   "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.3/TypeStat-0.5.3-win64.zip",
   "changelog": "修复高缩放（125%/200%/300%）下窗口不跟随 DPI 变大、设置页能看到的范围越来越小的问题：窗口几何改为「逻辑尺寸 × DPI」，旧的窗口尺寸记录自动作废。",
-  "sha256": "6aa540dfbfe51162cabee1e75d3fa8542ab8c6b25af80ac2786e004b1363d50e",
-  "size": 1705483,
+  "sha256": "1912319a04145b89fe3c82f1a46c7001c5448d62480b01e270d651b823cb9450",
+  "size": 1705484,
   "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.3"
 }

@@ -2722,9 +2722,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     UINT savedDpi = 0;
     float savedW = 0.f, savedH = 0.f;
     bool useSaved = LoadWinPos(saved, savedDpi, savedW, savedH);
-    // 只有带 LogW/LogH 的新记录才可信；旧记录可能正是被压扁后写回去的那个
-    // 巴掌窗口，一律用默认尺寸重建，位置仍然沿用。
-    if (useSaved && savedW >= 640.f && savedH >= 420.f) {
+    // 旧记录（无 LogW/LogH）的尺寸不可信：0.5.2 在 300% 下会把被 WM_DPICHANGED
+    // 压到最小尺寸的窗口原样写回，换算后正好是 640×420，看起来"合法"却永远
+    // 画不全。只有换算后明显大于默认值（≥900×600）才采用，其余一律重建。
+    // 位置始终沿用。
+    if (useSaved && savedW >= 900.f && savedH >= 600.f) {
         g_logW = savedW;
         g_logH = savedH;
         if (g_logW > 1920.f) g_logW = 1920.f;

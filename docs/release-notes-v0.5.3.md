@@ -80,10 +80,10 @@
 `TypeStat-0.5.3-win64.zip` SHA-256：
 
 ```
-6aa540dfbfe51162cabee1e75d3fa8542ab8c6b25af80ac2786e004b1363d50e
+1912319a04145b89fe3c82f1a46c7001c5448d62480b01e270d651b823cb9450
 ```
 
-大小：`1705483` 字节
+大小：`1705484` 字节
 
 Payload 内五个二进制的 SHA-256：
 
@@ -91,6 +91,6 @@ Payload 内五个二进制的 SHA-256：
 |---|---|
 | `TypeStatLoader.exe` | `2866e8ae89c26a1ed6a4d651a567c79293774fa5057e4a210d7884cc83e3dded` |
 | `TypeStatServer.exe` | `8e2d4c2e39af9e17d4fcaa73ee2947e69d6d675e740967be83e9855f69bc4e6f` |
-| `TypeStatUI.exe` | `3e9ad00a2ce1a26b4d8ac51b9673d96dc7263108de20b9eeeb4f97de2c3d10ec` |
+| `TypeStatUI.exe` | `95079a75cae6befaa30997292766c0b98b4cb66ce8f8370804d63950a509b8e0` |
 | `TypeStatCore.dll` | `7b1086001aaef5d6eeca7d5357ebccc13bd049ef1a60ee34a2665edfe7a9c8ef` |
 | `TypeStatUpdater.exe` | `0806dc38f41c527ddce64209f8b105377f579eed1b41b9206abe038a8f845a1f` |
