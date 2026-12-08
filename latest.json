@@ -1,8 +1,8 @@
 {
-  "version": "0.5.3",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.3/TypeStat-0.5.3-win64.zip",
-  "changelog": "修复高缩放（125%/200%/300%）下窗口不跟随 DPI 变大、设置页能看到的范围越来越小的问题：窗口几何改为「逻辑尺寸 × DPI」，旧的窗口尺寸记录自动作废。",
-  "sha256": "1912319a04145b89fe3c82f1a46c7001c5448d62480b01e270d651b823cb9450",
-  "size": 1705484,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.3"
+  "version": "0.5.4",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.4/TypeStat-0.5.4-win64.zip",
+  "changelog": "修复设置页在高缩放/小屏下缺卡片：设置页改为两档密度（不足时整体压到 327 逻辑像素高），应用列表成为弹性元素，两列阈值下调到 620；125%/150%/200%/300% 均能一屏放下（300%+1080p 受桌面尺寸限制仍需滚动）。",
+  "sha256": "88bfcc35ba8075f19835f64a088342b4db6058ba72aa927529deb9f05d319772",
+  "size": 1708367,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.4"
 }

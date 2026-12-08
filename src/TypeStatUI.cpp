@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.3"
-#define TS_UI_VER_W  L"0.5.3"
+#define TS_UI_VER    "0.5.4"
+#define TS_UI_VER_W  L"0.5.4"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -1400,20 +1400,44 @@ static std::wstring SizeText(unsigned long long bytes) {
 }
 
 static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) {
-    const float statusH = 34.f, gap = 12.f, gapX = 14.f;
-    const float hU = 150.f, hP = 90.f;          // 软件更新 / 网络代理
-    const float hA = 68.f, hC = 84.f;           // 单行卡片 / 保留期
+    const float statusH = 34.f, gapX = 14.f;
     const float avail = vh - statusH - 14.f - top;
 
-    // 宽屏两列：200% 缩放（逻辑 960×600）下也能一屏放下全部设置。
-    // 窄屏退回单列 + 滚动。
-    const bool twoCol = (w >= 700.f);
+    // 宽屏两列、窄屏单列。阈值取 620：300% + 1080p 时整屏只剩 ~635 逻辑宽，
+    // 双列仍比单列能多露出 3 张卡片，宽度也还放得下保留期按钮组。
+    const bool twoCol = (w >= 620.f);
+
+    // ---- 密度：先"舒适"，放不下换"紧凑"，再放不下才滚动 ----
+    // 统计页每帧都用客户区高度算卡片/图表的可用高度，剩余空间给趋势图这个弹性
+    // 元素，所以窗口多大都能撑满；设置页原来是一摞固定高度的卡片（150+90+84+68），
+    // 高度不够时只能把最后几张裁掉。这里补上同样的弹性：
+    //   1) 高度不够时整页降一档（卡片压扁、间距收窄、副标题让位）；
+    //   2) 应用列表吃掉剩余高度；
+    //   3) 压到最紧仍放不下，才退化成滚动。
+    struct Metric { float hU, hP, hC, hA, gap; };
+    Metric m = { 150.f, 90.f, 84.f, 68.f, 12.f };      // 舒适
+    bool compact = false;
+    {
+        float leftNeed = m.hU + m.gap + m.hP + m.gap + m.hC + m.gap + m.hA;
+        float need = twoCol ? leftNeed
+                            : leftNeed + m.gap + m.hA + m.gap + m.hA + m.gap + 160.f;
+        if (need > avail) {
+            // 110+7+70+7+72+7+54 = 327：正好是 200% + 1080p（逻辑 960×540）
+            // 能给的可用高度，这一档必须一屏放下，不能再留 9px 滚动。
+            m = { 110.f, 70.f, 72.f, 54.f, 7.f };      // 紧凑
+            compact = true;
+        }
+    }
+    const float gap = m.gap, hU = m.hU, hP = m.hP, hC = m.hC, hA = m.hA;
+
     const float leftW  = twoCol ? floorf((w - gapX) * 0.56f + 0.5f) : w;
     const float rightW = twoCol ? (w - gapX - leftW) : w;
     const float colR   = pad + leftW + gapX;
 
-    float listH = twoCol ? (avail - (hA + gap) * 2.f) : 240.f;
-    if (listH < 180.f) listH = 180.f;
+    // 列表是弹性元素：两列时把右列剩余高度全给它
+    const float listMin = compact ? 150.f : 180.f;
+    float listH = twoCol ? (avail - (hA + gap) * 2.f) : (compact ? 200.f : 240.f);
+    if (twoCol && listH < listMin) listH = listMin;
 
     const float leftH  = hU + gap + hP + gap + hC + gap + hA;
     const float rightH = hA + gap + hA + gap + listH;
@@ -1424,12 +1448,11 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     if (g_setScroll > g_setMaxScroll) g_setScroll = g_setMaxScroll;
     if (g_setScroll < 0.f) g_setScroll = 0.f;
 
-    TsUpdateLog("settings layout: w=%.1f vh=%.1f twoCol=%d leftW=%.1f rightW=%.1f avail=%.1f contentH=%.1f",
-                (double)w, (double)vh, twoCol ? 1 : 0, (double)leftW, (double)rightW,
-                (double)avail, (double)contentH);
+    TsUpdateLog("settings layout: w=%.1f vh=%.1f twoCol=%d compact=%d leftW=%.1f avail=%.1f contentH=%.1f scroll=%.1f",
+                (double)w, (double)vh, twoCol ? 1 : 0, compact ? 1 : 0, (double)leftW,
+                (double)avail, (double)contentH, (double)g_setMaxScroll);
 
-    // 可视区可能被挤得很矮（小屏 + 高缩放），裁剪高度给个下限，
-    // 免得 GDI+ 收到负高度后整页画不出来——宁可可滚动，也不要白屏。
+    // 可视区被挤得很矮时也给裁剪高度一个下限，免得 GDI+ 收到负高度整页画不出来
     float clipH = avail > 8.f ? avail + 4.f : 8.f;
     g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, clipH));
     float yL = top - g_setScroll;
@@ -1439,26 +1462,16 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF cu(pad, yL, leftW, hU);
         SettingsCard(g, cu);
-        Txt(g, L"软件更新", RectF(cu.X + 18.f, cu.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
-        Txt(g, L"当前版本 v" TS_UI_VER_W L" · 自动检查 / 多通道下载",
-            RectF(cu.X + 18.f, cu.Y + 34.f, cu.Width - 150.f, 18.f), g_fSub, g_theme->textMuted);
 
         int ph = UpdPhaseNow();
         bool busy = UpdBusy();
+        bool ac = UpdAutoCheckEnabled();
         std::wstring uver, ulog, uerr, ustage;
         unsigned long long usize = 0, ugot = 0;
         UpdLock();
         uver = g_upd.ver; ulog = g_upd.changelog; uerr = g_upd.err;
         ustage = g_upd.stage; usize = g_upd.size; ugot = g_upd.got;
         UpdUnlock();
-
-        RectF bu(cu.X + cu.Width - 18.f - 96.f, cu.Y + 10.f, 96.f, 30.f);
-        if (busy) {
-            DrawBtn(g, bu, ph == UP_DOWNLOADING ? L"下载中…" : L"检查中…", false);
-        } else {
-            DrawBtn(g, bu, L"检查更新", false);
-            HitAdd(bu, 60);
-        }
 
         std::wstring mainText, detail;
         Color mainColor = g_theme->textPri;
@@ -1502,7 +1515,7 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             mainText = uerr.empty() ? L"更新失败" : uerr;
             mainColor = g_theme->off;
             detail = g_set.proxy.empty()
-                ? L"可在「网络代理」填 Clash/v2ray 的 HTTP 端口，或打开发布页手动下载"
+                ? L"可在「网络代理」填 HTTP 端口，或打开发布页手动下载"
                 : L"当前代理可能不通；清空代理重试，或打开发布页手动下载";
             break;
         default:
@@ -1511,41 +1524,104 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             break;
         }
 
-        Txt(g, mainText.c_str(), RectF(cu.X + 18.f, cu.Y + 56.f, cu.Width - 36.f, 24.f),
-            g_fRow, mainColor);
-        if (ph == UP_DOWNLOADING) {
-            RectF tr(cu.X + 18.f, cu.Y + 84.f, cu.Width - 36.f, 8.f);
-            FillRound(g, tr, 4.f, g_theme->track);
-            int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
-            if (pct > 0) {
-                float fw = tr.Width * (float)pct / 1000.f;
-                if (fw > 2.f) FillRound(g, RectF(tr.X, tr.Y, fw, tr.Height), 4.f, g_theme->accent);
+        if (compact) {
+            // 紧凑版：标题、版本、按钮压到同一行，底部只留一条操作带
+            Txt(g, L"软件更新", RectF(cu.X + 16.f, cu.Y + 9.f, 84.f, 22.f),
+                g_fSection, g_theme->textPri);
+            Txt(g, L"v" TS_UI_VER_W, RectF(cu.X + 100.f, cu.Y + 11.f, 56.f, 18.f),
+                g_fAxis, g_theme->textMuted);
+            RectF bu(cu.X + cu.Width - 16.f - 92.f, cu.Y + 8.f, 92.f, 28.f);
+            if (busy) {
+                DrawBtn(g, bu, ph == UP_DOWNLOADING ? L"下载中…" : L"检查中…", false);
+            } else {
+                DrawBtn(g, bu, L"检查更新", false);
+                HitAdd(bu, 60);
             }
-        }
-        Txt(g, detail.c_str(), RectF(cu.X + 18.f, cu.Y + 92.f, cu.Width - 36.f, 18.f),
-            g_fSub, g_theme->textMuted);
 
-        // 左下：始终保留手动下载入口；右下：可更新时"立即更新"，失败时"重试"
-        RectF rl(cu.X + 18.f, cu.Y + 112.f, 108.f, 30.f);
-        DrawBtn(g, rl, L"打开发布页", false);
-        HitAdd(rl, 63);
+            float mw = cu.Width - 32.f - 100.f;
+            if (mw < 100.f) mw = 100.f;
+            Txt(g, mainText.c_str(), RectF(cu.X + 16.f, cu.Y + 34.f, mw, 22.f),
+                g_fRow, mainColor);
+            Txt(g, detail.c_str(), RectF(cu.X + 16.f, cu.Y + 56.f, cu.Width - 32.f, 16.f),
+                g_fAxis, g_theme->textMuted);
 
-        bool ac = UpdAutoCheckEnabled();
-        RectF ck(cu.X + 140.f, cu.Y + 117.f, 14.f, 14.f);
-        FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
-        StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
-        RectF ckh(cu.X + 136.f, cu.Y + 110.f, 132.f, 30.f);
-        Txt(g, L"启动时自动检查", RectF(cu.X + 160.f, cu.Y + 110.f, 120.f, 30.f),
-            g_fSub, g_theme->textSec);
-        HitAdd(ckh, 66);
-        if (ph == UP_AVAIL && !busy) {
-            RectF go(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
-            DrawBtn(g, go, L"立即更新", true);
-            HitAdd(go, 62);
-        } else if (ph == UP_ERROR && !busy) {
-            RectF rt(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
-            DrawBtn(g, rt, L"重试", true);
-            HitAdd(rt, 61);
+            if (ph == UP_DOWNLOADING) {
+                RectF tr(cu.X + 16.f, cu.Y + 74.f, cu.Width - 32.f, 4.f);
+                FillRound(g, tr, 2.f, g_theme->track);
+                int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
+                if (pct > 0) {
+                    float fw = tr.Width * (float)pct / 1000.f;
+                    if (fw > 2.f) FillRound(g, RectF(tr.X, tr.Y, fw, tr.Height), 2.f, g_theme->accent);
+                }
+            }
+
+            RectF rl(cu.X + 16.f, cu.Y + hU - 32.f, 92.f, 26.f);
+            DrawBtn(g, rl, L"打开发布页", false);
+            HitAdd(rl, 63);
+
+            RectF ck(cu.X + 116.f, cu.Y + hU - 28.f, 14.f, 14.f);
+            FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
+            StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
+            Txt(g, L"自动检查", RectF(cu.X + 136.f, cu.Y + hU - 34.f, 90.f, 26.f),
+                g_fSub, g_theme->textSec);
+            HitAdd(RectF(cu.X + 112.f, cu.Y + hU - 36.f, 118.f, 30.f), 66);
+
+            if (ph == UP_AVAIL && !busy) {
+                RectF go(cu.X + cu.Width - 16.f - 92.f, cu.Y + hU - 34.f, 92.f, 28.f);
+                DrawBtn(g, go, L"立即更新", true);
+                HitAdd(go, 62);
+            } else if (ph == UP_ERROR && !busy) {
+                RectF rt(cu.X + cu.Width - 16.f - 92.f, cu.Y + hU - 34.f, 92.f, 28.f);
+                DrawBtn(g, rt, L"重试", true);
+                HitAdd(rt, 61);
+            }
+        } else {
+            Txt(g, L"软件更新", RectF(cu.X + 18.f, cu.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+            Txt(g, L"当前版本 v" TS_UI_VER_W L" · 自动检查 / 多通道下载",
+                RectF(cu.X + 18.f, cu.Y + 34.f, cu.Width - 150.f, 18.f), g_fSub, g_theme->textMuted);
+
+            RectF bu(cu.X + cu.Width - 18.f - 96.f, cu.Y + 10.f, 96.f, 30.f);
+            if (busy) {
+                DrawBtn(g, bu, ph == UP_DOWNLOADING ? L"下载中…" : L"检查中…", false);
+            } else {
+                DrawBtn(g, bu, L"检查更新", false);
+                HitAdd(bu, 60);
+            }
+
+            Txt(g, mainText.c_str(), RectF(cu.X + 18.f, cu.Y + 56.f, cu.Width - 36.f, 24.f),
+                g_fRow, mainColor);
+            if (ph == UP_DOWNLOADING) {
+                RectF tr(cu.X + 18.f, cu.Y + 84.f, cu.Width - 36.f, 8.f);
+                FillRound(g, tr, 4.f, g_theme->track);
+                int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
+                if (pct > 0) {
+                    float fw = tr.Width * (float)pct / 1000.f;
+                    if (fw > 2.f) FillRound(g, RectF(tr.X, tr.Y, fw, tr.Height), 4.f, g_theme->accent);
+                }
+            }
+            Txt(g, detail.c_str(), RectF(cu.X + 18.f, cu.Y + 92.f, cu.Width - 36.f, 18.f),
+                g_fSub, g_theme->textMuted);
+
+            RectF rl(cu.X + 18.f, cu.Y + 112.f, 108.f, 30.f);
+            DrawBtn(g, rl, L"打开发布页", false);
+            HitAdd(rl, 63);
+
+            RectF ck(cu.X + 140.f, cu.Y + 117.f, 14.f, 14.f);
+            FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
+            StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
+            Txt(g, L"启动时自动检查", RectF(cu.X + 160.f, cu.Y + 110.f, 124.f, 30.f),
+                g_fSub, g_theme->textSec);
+            HitAdd(RectF(cu.X + 136.f, cu.Y + 110.f, 132.f, 30.f), 66);
+
+            if (ph == UP_AVAIL && !busy) {
+                RectF go(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
+                DrawBtn(g, go, L"立即更新", true);
+                HitAdd(go, 62);
+            } else if (ph == UP_ERROR && !busy) {
+                RectF rt(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
+                DrawBtn(g, rt, L"重试", true);
+                HitAdd(rt, 61);
+            }
         }
         yL += hU + gap;
     }
@@ -1554,27 +1630,51 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF cp(pad, yL, leftW, hP);
         SettingsCard(g, cp);
-        Txt(g, L"网络代理", RectF(cp.X + 18.f, cp.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
-        Txt(g, L"留空自动使用系统代理；仅支持 HTTP 代理",
-            RectF(cp.X + 18.f, cp.Y + 36.f, cp.Width - 36.f, 18.f), g_fSub, g_theme->textMuted);
 
-        RectF pe(cp.X + 18.f, cp.Y + 52.f, cp.Width - 36.f - 84.f, 30.f);
-        FillRound(g, pe, 8.f, g_theme->bg);
-        StrokeRound(g, pe, 8.f, g_proxyFocus ? g_theme->accent : g_theme->cardBorder,
-                    g_proxyFocus ? 1.6f : 1.f);
-        if (g_proxyEdit.empty() && !g_proxyFocus) {
-            Txt(g, L"如 127.0.0.1:7897（留空自动）",
-                RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height), g_fRow, g_theme->textMuted);
+        if (compact) {
+            Txt(g, L"网络代理", RectF(cp.X + 16.f, cp.Y + 9.f, 96.f, 22.f), g_fSection, g_theme->textPri);
+            Txt(g, L"留空用系统代理", RectF(cp.X + 112.f, cp.Y + 11.f, cp.Width - 128.f, 18.f),
+                g_fAxis, g_theme->textMuted);
+            RectF pe(cp.X + 16.f, cp.Y + 36.f, cp.Width - 32.f - 82.f, 28.f);
+            FillRound(g, pe, 8.f, g_theme->bg);
+            StrokeRound(g, pe, 8.f, g_proxyFocus ? g_theme->accent : g_theme->cardBorder,
+                        g_proxyFocus ? 1.6f : 1.f);
+            if (g_proxyEdit.empty() && !g_proxyFocus) {
+                Txt(g, L"如 127.0.0.1:7897", RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
+                    g_fRow, g_theme->textMuted);
+            } else {
+                std::wstring shown = g_proxyEdit + (g_proxyFocus ? L"|" : L"");
+                Txt(g, shown.c_str(), RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
+                    g_fRow, g_theme->textPri);
+            }
+            HitAdd(pe, 64);
+
+            RectF ps(cp.X + cp.Width - 16.f - 74.f, cp.Y + 36.f, 74.f, 28.f);
+            DrawBtn(g, ps, L"保存", true);
+            HitAdd(ps, 65);
         } else {
-            std::wstring shown = g_proxyEdit + (g_proxyFocus ? L"|" : L"");
-            Txt(g, shown.c_str(), RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
-                g_fRow, g_theme->textPri);
-        }
-        HitAdd(pe, 64);
+            Txt(g, L"网络代理", RectF(cp.X + 18.f, cp.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+            Txt(g, L"留空自动使用系统代理；仅支持 HTTP 代理",
+                RectF(cp.X + 18.f, cp.Y + 36.f, cp.Width - 36.f, 18.f), g_fSub, g_theme->textMuted);
 
-        RectF ps(cp.X + cp.Width - 18.f - 74.f, cp.Y + 52.f, 74.f, 30.f);
-        DrawBtn(g, ps, L"保存", true);
-        HitAdd(ps, 65);
+            RectF pe(cp.X + 18.f, cp.Y + 52.f, cp.Width - 36.f - 84.f, 30.f);
+            FillRound(g, pe, 8.f, g_theme->bg);
+            StrokeRound(g, pe, 8.f, g_proxyFocus ? g_theme->accent : g_theme->cardBorder,
+                        g_proxyFocus ? 1.6f : 1.f);
+            if (g_proxyEdit.empty() && !g_proxyFocus) {
+                Txt(g, L"如 127.0.0.1:7897（留空自动）",
+                    RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height), g_fRow, g_theme->textMuted);
+            } else {
+                std::wstring shown = g_proxyEdit + (g_proxyFocus ? L"|" : L"");
+                Txt(g, shown.c_str(), RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
+                    g_fRow, g_theme->textPri);
+            }
+            HitAdd(pe, 64);
+
+            RectF ps(cp.X + cp.Width - 18.f - 74.f, cp.Y + 52.f, 74.f, 30.f);
+            DrawBtn(g, ps, L"保存", true);
+            HitAdd(ps, 65);
+        }
         yL += hP + gap;
     }
 
@@ -1582,21 +1682,30 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF c2(pad, yL, leftW, hC);
         SettingsCard(g, c2);
-        Txt(g, L"数据保留期", RectF(c2.X + 18.f, c2.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
         {
             wchar_t sub2[96];
             swprintf_s(sub2, L"当前保留 %d 天", g_set.retention);
-            Txt(g, sub2, RectF(c2.X + 18.f, c2.Y + 38.f, c2.Width - 360.f, 18.f), g_fSub, g_theme->textMuted);
+            if (compact) {
+                Txt(g, L"数据保留期", RectF(c2.X + 16.f, c2.Y + 9.f, 96.f, 22.f), g_fSection, g_theme->textPri);
+                Txt(g, sub2, RectF(c2.X + 112.f, c2.Y + 11.f, c2.Width - 128.f, 18.f),
+                    g_fAxis, g_theme->textMuted);
+            } else {
+                Txt(g, L"数据保留期", RectF(c2.X + 18.f, c2.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
+                Txt(g, sub2, RectF(c2.X + 18.f, c2.Y + 38.f, c2.Width - 360.f, 18.f),
+                    g_fSub, g_theme->textMuted);
+            }
         }
 
         static const int kDays[4] = {90, 180, 365, 730};
-        const float by = c2.Y + (hC - 30.f) * 0.5f;
+        const float bh = compact ? 28.f : 30.f;
+        const float by = compact ? (c2.Y + 38.f) : (c2.Y + (hC - 30.f) * 0.5f);
+        const float inset = compact ? 16.f : 18.f;
         if (g_retEditFocus) {
-            const float bw = 56.f, eg = 8.f;
-            float rx = c2.X + c2.Width - 18.f;
-            RectF cb(rx - bw, by, bw, 30.f);  rx -= bw + eg;
-            RectF sb(rx - bw, by, bw, 30.f);  rx -= bw + eg;
-            RectF eb(rx - 110.f, by, 110.f, 30.f);
+            const float bw = compact ? 54.f : 56.f, eg = 8.f;
+            float rx = c2.X + c2.Width - inset;
+            RectF cb(rx - bw, by, bw, bh);  rx -= bw + eg;
+            RectF sb(rx - bw, by, bw, bh);  rx -= bw + eg;
+            RectF eb(rx - 110.f, by, 110.f, bh);
             FillRound(g, eb, 8.f, g_theme->bg);
             StrokeRound(g, eb, 8.f, g_theme->accent, 1.6f);
             if (g_retEdit.empty()) {
@@ -1613,11 +1722,11 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             DrawBtn(g, cb, L"取消", false);
             HitAdd(eb, 25); HitAdd(sb, 25); HitAdd(cb, 26);
         } else {
-            const float bw = 60.f, bgap = 6.f;
+            const float bw = compact ? 56.f : 60.f, bgap = 6.f;
             const int n = 5;
-            float bx = c2.X + c2.Width - 18.f - (bw * n + bgap * (n - 1));
+            float bx = c2.X + c2.Width - inset - (bw * n + bgap * (n - 1));
             for (int i = 0; i < 4; ++i) {
-                RectF b(bx + i * (bw + bgap), by, bw, 30.f);
+                RectF b(bx + i * (bw + bgap), by, bw, bh);
                 wchar_t lab[16];
                 swprintf_s(lab, L"%d 天", kDays[i]);
                 DrawBtn(g, b, lab, g_set.retention == kDays[i]);
@@ -1625,7 +1734,7 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             }
             bool custom = true;
             for (int i = 0; i < 4; ++i) if (g_set.retention == kDays[i]) custom = false;
-            RectF bc(bx + 4.f * (bw + bgap), by, bw, 30.f);
+            RectF bc(bx + 4.f * (bw + bgap), by, bw, bh);
             DrawBtn(g, bc, L"自定义", custom);
             HitAdd(bc, 24);
         }
@@ -1636,15 +1745,21 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF c3b(pad, yL, leftW, hA);
         SettingsCard(g, c3b);
-        const wchar_t* naSub = L"名单外应用弹窗提醒";
-        if (g_set.newapp == L"auto") naSub = L"所有应用自动统计";
-        else if (g_set.newapp == L"off") naSub = L"只统计名单内应用";
-        CardHead(g, c3b, L"新应用处理", naSub);
+        if (compact) {
+            Txt(g, L"新应用处理", RectF(c3b.X + 16.f, c3b.Y + 17.f, 120.f, 22.f),
+                g_fSection, g_theme->textPri);
+        } else {
+            const wchar_t* naSub = L"名单外应用弹窗提醒";
+            if (g_set.newapp == L"auto") naSub = L"所有应用自动统计";
+            else if (g_set.newapp == L"off") naSub = L"只统计名单内应用";
+            CardHead(g, c3b, L"新应用处理", naSub);
+        }
         {
             static const wchar_t* kLab[3] = {L"自动", L"提醒", L"禁用"};
             static const wchar_t* kVal[3] = {L"auto", L"notify", L"off"};
             const float bw2 = 54.f, bg2 = 6.f;
-            float bx2 = c3b.X + c3b.Width - 18.f - (bw2 * 3.f + bg2 * 2.f);
+            const float inset = compact ? 16.f : 18.f;
+            float bx2 = c3b.X + c3b.Width - inset - (bw2 * 3.f + bg2 * 2.f);
             for (int i = 0; i < 3; ++i) {
                 RectF b(bx2 + i * (bw2 + bg2), c3b.Y + (hA - 30.f) * 0.5f, bw2, 30.f);
                 DrawBtn(g, b, kLab[i], g_set.newapp == kVal[i]);
@@ -1658,9 +1773,15 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF c1(twoCol ? colR : pad, yR, twoCol ? rightW : w, hA);
         SettingsCard(g, c1);
-        CardHead(g, c1, L"统计开关",
-                 g_set.paused ? L"已暂停：不记录新按键" : L"正在统计：只记字符数");
-        RectF bp(c1.X + c1.Width - 18.f - 100.f, c1.Y + (hA - 32.f) * 0.5f, 100.f, 32.f);
+        if (compact) {
+            Txt(g, L"统计开关", RectF(c1.X + 16.f, c1.Y + 17.f, 140.f, 22.f),
+                g_fSection, g_theme->textPri);
+        } else {
+            CardHead(g, c1, L"统计开关",
+                     g_set.paused ? L"已暂停：不记录新按键" : L"正在统计：只记字符数");
+        }
+        RectF bp(c1.X + c1.Width - (compact ? 16.f : 18.f) - 100.f,
+                 c1.Y + (hA - 32.f) * 0.5f, 100.f, 32.f);
         DrawBtn(g, bp, g_set.paused ? L"恢复统计" : L"暂停统计", g_set.paused);
         HitAdd(bp, 10);
         yR += hA + gap;
@@ -1670,35 +1791,60 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     {
         RectF c3a(twoCol ? colR : pad, yR, twoCol ? rightW : w, hA);
         SettingsCard(g, c3a);
-        CardHead(g, c3a, L"开机自启",
-                 g_set.autostart ? L"登录后自动运行" : L"需要手动启动");
-        RectF ba(c3a.X + c3a.Width - 18.f - 104.f, c3a.Y + (hA - 30.f) * 0.5f, 104.f, 30.f);
+        if (compact) {
+            Txt(g, L"开机自启", RectF(c3a.X + 16.f, c3a.Y + 17.f, 140.f, 22.f),
+                g_fSection, g_theme->textPri);
+        } else {
+            CardHead(g, c3a, L"开机自启",
+                     g_set.autostart ? L"登录后自动运行" : L"需要手动启动");
+        }
+        RectF ba(c3a.X + c3a.Width - (compact ? 16.f : 18.f) - 104.f,
+                 c3a.Y + (hA - 30.f) * 0.5f, 104.f, 30.f);
         DrawBtn(g, ba, g_set.autostart ? L"关闭自启" : L"开启自启", g_set.autostart);
         HitAdd(ba, 30);
         yR += hA + gap;
     }
 
-    // 5) 名单（右列，尽量占满剩余高度）
+    // 5) 名单（右列，占满剩余高度）
     {
         RectF c4(twoCol ? colR : pad, yR, twoCol ? rightW : w, listH);
         SettingsCard(g, c4);
-        const wchar_t* wlSub = L"移除后立即停止计数";
-        if (g_set.newapp == L"auto") wlSub = L"自动模式：名单仅作参考";
-        else if (g_set.newapp == L"off") wlSub = L"新应用不会提醒";
-        CardHead(g, c4, L"统计的应用", wlSub);
 
-        float listTop = c4.Y + 62.f;
-        float listBottom = c4.Y + c4.Height - 52.f;
+        const bool tight = (c4.Height < 190.f);
+        float listTop, listBottom, rowStep;
+        if (compact) {
+            Txt(g, L"统计的应用", RectF(c4.X + 16.f, c4.Y + 9.f, 200.f, 22.f),
+                g_fSection, g_theme->textPri);
+            if (!tight) {
+                const wchar_t* wlSub = L"移除后立即停止计数";
+                if (g_set.newapp == L"auto") wlSub = L"自动模式：名单仅作参考";
+                else if (g_set.newapp == L"off") wlSub = L"新应用不会提醒";
+                Txt(g, wlSub, RectF(c4.X + 16.f, c4.Y + 30.f, c4.Width - 32.f, 16.f),
+                    g_fAxis, g_theme->textMuted);
+            }
+            listTop = c4.Y + (tight ? 38.f : 50.f);
+            listBottom = c4.Y + c4.Height - 46.f;
+            rowStep = 28.f;
+        } else {
+            const wchar_t* wlSub = L"移除后立即停止计数";
+            if (g_set.newapp == L"auto") wlSub = L"自动模式：名单仅作参考";
+            else if (g_set.newapp == L"off") wlSub = L"新应用不会提醒";
+            CardHead(g, c4, L"统计的应用", wlSub);
+            listTop = c4.Y + 62.f;
+            listBottom = c4.Y + c4.Height - 52.f;
+            rowStep = 30.f;
+        }
+
         const bool wideList = c4.Width >= 560.f;
         float colW = wideList ? (c4.Width - 36.f - 16.f) * 0.5f : (c4.Width - 36.f);
-        int rows = (int)((listBottom - listTop) / 30.f);
+        int rows = (int)((listBottom - listTop) / rowStep);
         if (rows < 1) rows = 1;
         int cap = rows * (wideList ? 2 : 1);
         for (size_t i = 0; i < g_set.wl.size() && (int)i < cap; ++i) {
             int col = wideList ? (int)i / rows : 0;
             int row = wideList ? (int)i % rows : (int)i;
             float x = c4.X + 18.f + col * (colW + 16.f);
-            float yy = listTop + row * 30.f;
+            float yy = listTop + row * rowStep;
             Txt(g, g_set.wl[i].c_str(), RectF(x, yy, colW - 64.f, 26.f), g_fRow, g_theme->textPri);
             RectF rb(x + colW - 56.f, yy + 2.f, 52.f, 24.f);
             DrawBtn(g, rb, L"移除", false, true);
@@ -1706,7 +1852,8 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
         }
         if (g_set.wl.empty()) {
             EmptyState(g, RectF(c4.X + 18.f, listTop, c4.Width - 36.f, listBottom - listTop),
-                       L"名单为空：所有应用都不统计", L"在下方输入进程名，例如 idea64.exe");
+                       L"名单为空：所有应用都不统计",
+                       tight ? L"" : L"在下方输入进程名，例如 idea64.exe");
         }
 
         RectF eb(c4.X + 18.f, c4.Y + c4.Height - 44.f, c4.Width - 36.f - 100.f, 30.f);
@@ -1730,7 +1877,7 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
 
     g.ResetClip();
 
-    // 内容超出可视区时的滚动条：加宽到 6px，避免"设置页显示不全"却看不出能滚
+    // 内容超出可视区时的滚动条：6px，避免"显示不全"却看不出能滚
     if (g_setMaxScroll > 0.f) {
         float trackX = pad + w + 8.f;
         float trackH = avail;
@@ -2099,6 +2246,17 @@ static void Paint(HWND h, HDC hdc) {
     const float pad = 26.f;
     const float vw = (float)W / g_scale;      // 逻辑窗口尺寸
     const float vh = (float)H / g_scale;
+
+    // 诊断：尺寸/DPI 变化时记一行，远程排查"窗口到底多大"用
+    {
+        static int lastW = -1, lastH = -1;
+        static UINT lastDpi = 0;
+        if (W != lastW || H != lastH || g_dpi != lastDpi) {
+            lastW = W; lastH = H; lastDpi = g_dpi;
+            TsUpdateLog("paint: px=%dx%d logical=%.0fx%.0f dpi=%u",
+                        W, H, (double)vw, (double)vh, g_dpi);
+        }
+    }
     const float w = vw - pad * 2.f;
     const float statusH = 34.f;
 
