@@ -33,7 +33,7 @@ static bool             g_lockInit  = false;
 static HANDLE           g_evtFile   = INVALID_HANDLE_VALUE;
 static HANDLE           g_mtxLog    = nullptr;
 static HANDLE           g_evtStop   = nullptr;
-static char             g_app[12]   = {0};
+static char             g_app[64]   = {0};   // 完整 exe 名；事件记录仍按 12 字节截断
 static bool             g_debug     = false;
 
 static volatile LONG    g_sumCommit = 0, g_sumPassthru = 0, g_sumBulk = 0;
@@ -48,6 +48,8 @@ struct CtxState {
 struct ThreadState {
     DWORD          tid      = 0;
     volatile LONG  state    = 0;      // 0=新建 1=初始化中 2=就绪 3=失败
+    DWORD          initQueued = 0;    // 排队初始化的时刻（GetTickCount）
+    UINT_PTR       timerId    = 0;    // 线程定时器 id，0 表示未挂
     ITfThreadMgr*  tm       = nullptr;
     ITfDocumentMgr* dm      = nullptr;
     ITfContext*    ctx      = nullptr;
@@ -78,6 +80,33 @@ static void Dbg(const char* fmt, ...) {
     va_end(ap);
     if (n > 0 && n < (int)sizeof(buf) - 1) { buf[n++] = '\n'; }
     DWORD w = 0; WriteFile(h, buf, (DWORD)n, &w, nullptr);
+    CloseHandle(h);
+}
+
+// ---------- 初始化诊断 ----------
+// 每个宿主进程只写「成功一次 / 失败一次」两行，不含任何用户输入内容。
+// 0.5.1 之后统计静默失效时，这行日志能直接区分"没挂钩"和"TSF 没起来"。
+static volatile LONG g_diagOk = 0, g_diagFail = 0;
+
+static void DiagInit(const char* result, long hr) {
+    volatile LONG* flag = (hr == 0) ? &g_diagOk : &g_diagFail;
+    if (InterlockedExchange(flag, 1)) return;
+    wchar_t dir[MAX_PATH] = {0}, path[MAX_PATH] = {0};
+    if (!TsDataDir(dir, MAX_PATH)) return;
+    swprintf_s(path, MAX_PATH, L"%s\\core.log", dir);
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char buf[256];
+    int n = sprintf_s(buf, sizeof(buf),
+                      "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s hr=0x%08lX\r\n",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                      (unsigned long)GetCurrentThreadId(), result, g_app, (unsigned long)hr);
+    if (n > 0) {
+        DWORD w = 0;
+        WriteFile(h, buf, (DWORD)n, &w, nullptr);
+    }
     CloseHandle(h);
 }
 
@@ -450,6 +479,7 @@ static void InitOnUIThread(ThreadState* ts) {
     if (hrCo == RPC_E_CHANGED_MODE) {
         ts->state = 3;
         Emit(TK_INIT_FAIL, TF_MTA, 0);
+        DiagInit("fail-mta", (long)hrCo);
         Dbg("CoInitializeEx RPC_E_CHANGED_MODE, abort");
         return;
     }
@@ -459,14 +489,17 @@ static void InitOnUIThread(ThreadState* ts) {
     if (FAILED(hr) || !ts->tm) {
         ts->state = 3;
         Emit(TK_INIT_FAIL, 0, 0);
+        DiagInit("fail-com", (long)hr);
         Dbg("CoCreateInstance failed hr=0x%08X", (unsigned)hr);
         return;
     }
 
     TfClientId cid = 0;
-    if (FAILED(ts->tm->Activate(&cid))) {
+    HRESULT hrAct = ts->tm->Activate(&cid);
+    if (FAILED(hrAct)) {
         ts->state = 3;
         Emit(TK_INIT_FAIL, 0, 0);
+        DiagInit("fail-activate", (long)hrAct);
         return;
     }
 
@@ -493,6 +526,7 @@ static void InitOnUIThread(ThreadState* ts) {
 
     ts->state = 2;
     Emit(TK_INIT, 0, 0);
+    DiagInit("ok", 0);
     Dbg("init done clientId=%lu", (unsigned long)cid);
 }
 
@@ -524,7 +558,10 @@ static ThreadState* GetSlot() {
 static void CALLBACK TSInitTimer(HWND, UINT, UINT_PTR id, DWORD) {
     KillTimer(nullptr, id);
     ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
-    if (ts && ts->state == 1) InitOnUIThread(ts);
+    if (ts && ts->state == 1) {
+        ts->timerId = 0;
+        InitOnUIThread(ts);
+    }
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK TypeStatHookProc(int code, WPARAM wp, LPARAM lp) {
@@ -532,9 +569,19 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TypeStatHookProc(int code, WPA
         ThreadState* ts = GetSlot();
         if (ts && ts->state == 0) {
             ts->state = 1;                 // 先占住，避免同一线程重复排队
+            ts->initQueued = GetTickCount();
             // nIDEvent=0：由系统分配唯一 ID，避免和宿主自己的定时器撞号
-            if (!SetTimer(nullptr, 0, 1, TSInitTimer))
+            ts->timerId = SetTimer(nullptr, 0, 1, TSInitTimer);
+            if (!ts->timerId)
                 InitOnUIThread(ts);        // 极老系统/无消息循环时退回同步初始化
+        } else if (ts && ts->state == 1) {
+            // 兜底：定时器没被派发（宿主自定义消息循环、定时器被清理等）。
+            // 只要线程还在处理消息，钩子就会再次进来，1 秒后同步初始化，
+            // 宁可承担一次初始化开销，也不能让统计永久失效。
+            if (ts->initQueued && GetTickCount() - ts->initQueued >= 1000) {
+                if (ts->timerId) { KillTimer(nullptr, ts->timerId); ts->timerId = 0; }
+                InitOnUIThread(ts);
+            }
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);

@@ -415,6 +415,26 @@ static void StartServer() {
     }
 }
 
+// 服务端守护：正常情况下 g_srv 一直活着；一旦退出（被杀、数据库异常、
+// 上次更新残留的 already running 竞态），10 秒退避后重新拉起一次。
+static DWORD g_lastSrvTry = 0;
+static void EnsureServer() {
+    if (g_srv.hProcess) {
+        if (WaitForSingleObject(g_srv.hProcess, 0) != WAIT_OBJECT_0) return;   // 还活着
+        DWORD code = 0;
+        GetExitCodeProcess(g_srv.hProcess, &code);
+        CloseHandle(g_srv.hProcess);
+        if (g_srv.hThread) CloseHandle(g_srv.hThread);
+        g_srv.hProcess = nullptr;
+        g_srv.hThread = nullptr;
+        Log("server exited code=%lu, scheduling restart", (unsigned long)code);
+    }
+    DWORD now = GetTickCount();
+    if (g_lastSrvTry && now - g_lastSrvTry < 10000) return;
+    g_lastSrvTry = now;
+    StartServer();
+}
+
 static void StopServer() {
     // 让服务端尽快退出；若它不在，父进程句柄失效也会让它自己退
     HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, TS_SERVER_STOP);
@@ -737,6 +757,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (++pollTick >= 10) {          // 约 3 秒一次
                 pollTick = 0;
                 PruneHooks();
+                EnsureServer();
             }
             HandleForeground(GetForegroundWindow());
         }
@@ -815,9 +836,14 @@ int main(int argc, char** argv) {
     PublishShared();
 
     swprintf_s(g_dll, MAX_PATH, L"%s\\TypeStatCore.dll", g_dir);
-    g_hDll = LoadLibraryW(g_dll);
+    // 更新刚替换完 DLL 时可能被杀软/索引器短暂占用，重试几次再放弃
+    for (int attempt = 0; attempt < 4 && !g_hDll; ++attempt) {
+        if (attempt) Sleep(800);
+        g_hDll = LoadLibraryW(g_dll);
+        if (!g_hDll) Log("LoadLibrary(%S) attempt %d failed err=%lu",
+                         g_dll, attempt + 1, GetLastError());
+    }
     if (!g_hDll) {
-        Log("LoadLibrary(%S) failed err=%lu", g_dll, GetLastError());
         printf("{\"ok\":false,\"error\":\"core dll load failed\"}\n");
         return 3;
     }

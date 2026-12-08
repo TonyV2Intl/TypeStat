@@ -1,8 +1,8 @@
 {
-  "version": "0.5.5",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.5/TypeStat-0.5.5-win64.zip",
-  "changelog": "修复设置页高缩放下显示不全：滚动裁剪矩形按逻辑像素设置，未乘 DPI，200% 时只画左上四分之一；现改为物理像素换算。统计页不受影响（它没有裁剪区）。",
-  "sha256": "828d1418a2ea4c9b60819cd5092a92982ab4ff8a80cbc4d6ad83f8f2116988a6",
-  "size": 1708408,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.5"
+  "version": "0.5.6",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.6/TypeStat-0.5.6-win64.zip",
+  "changelog": "修复更新后统计不计数：TSF 初始化只依赖线程定时器、部分宿主不派发 WM_TIMER，state 永远停在初始化中；现加 1 秒同步兜底。另修复进程名缓冲区 12 字节导致 WindowsTerminal.exe 等长名字应用匹配不上白名单的问题。升级后请重启要统计的应用或重启电脑，旧 DLL 才会换新。",
+  "sha256": "7c84ffb946f4faa877cd379b011d7b6439b0f38a4f375a978e8248e962c2bd0e",
+  "size": 1709180,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.6"
 }
