@@ -2067,7 +2067,8 @@ static void PaintNetwork(Graphics& g, float pad, float top, float w, float vh) {
                     sel ? g_theme->accent : g_theme->textPri);
                 Txt(g, m.host, RectF(tx, r.Y + 24.f, tw, 16.f), g_fAxis, g_theme->textMuted);
             }
-            HitAdd(r, 80 + i);
+            // 滚动后滚出可视区的行不再响应点击（否则会点到标题栏背后的按钮）
+            if (r.Y >= top && r.Y + r.Height <= top + avail) HitAdd(r, 80 + i);
         }
     }
 
