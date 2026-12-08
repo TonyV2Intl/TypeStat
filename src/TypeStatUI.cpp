@@ -602,7 +602,8 @@ static DWORD WINAPI UpdCheckThread(LPVOID param) {
     UpdLock(); proxy = g_upd.proxy; UpdUnlock();
 
     bool netFail = false;
-    bool ok = TsFetchLatest(proxy, L"TypeStat/" TS_UI_VER_W, info, err, netFail, used, stage);
+    bool ok = TsFetchLatest(proxy, L"TypeStat/" TS_UI_VER_W, info, err, netFail, used, stage,
+                               TS_UI_VER_W);
     if (!ok) {
         UpdLock();
         g_upd.err = err;

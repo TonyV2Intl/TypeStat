@@ -401,8 +401,13 @@ inline void TsBuildChannels(std::vector<TsChannel>& out) {
     out.push_back({L"ghproxy.net", L"https://ghproxy.net/" + raw, 4000, 6000});
     out.push_back({L"gh.llkk",     L"https://gh.llkk.cc/" + raw, 4000, 6000});
     out.push_back({L"gitmirror",   L"https://raw.gitmirror.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json", 4000, 6000});
-    out.push_back({L"jsDelivr",    L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json", 5000, 6000});
-    out.push_back({L"fastly",      L"https://fastly.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json", 5000, 6000});
+    // jsDelivr 对 @main 有长缓存（实测能停在几天前的版本）。带一个时间戳参数
+    // 让它按新 URL 回源，否则会出现“其他通道全挂时只拿到旧清单”的情况。
+    wchar_t bust[40];
+    swprintf_s(bust, L"?t=%llu", (unsigned long long)GetTickCount64());
+    std::wstring q = bust;
+    out.push_back({L"jsDelivr",    L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json" + q, 5000, 6000});
+    out.push_back({L"fastly",      L"https://fastly.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json" + q, 5000, 6000});
     out.push_back({L"GitHub",      raw, 5000, 6000});
 }
 
@@ -457,30 +462,56 @@ inline bool TsParseManifest(const std::string& body, TsUpdateInfo& info, std::ws
 // 此时 UI 才弹"无法连接更新服务器"并提供手动下载入口。
 inline bool TsFetchLatest(const std::wstring& proxy, const wchar_t* ua,
                           TsUpdateInfo& info, std::wstring& err, bool& netFail,
-                          std::wstring& channelUsed, std::wstring& stage) {
+                          std::wstring& channelUsed, std::wstring& stage,
+                          const wchar_t* curVer = L"") {
     std::vector<TsChannel> ch;
     TsBuildChannels(ch);
 
     std::wstring lastErr;
     bool anyHttp = false;
+    TsUpdateInfo best;
+    std::wstring bestCh;
+    bool haveBest = false;
+
     for (const auto& c : ch) {
         stage = L"正在连接 " + c.name + L"…";
         std::string body;
         TsHttpResult r;
         if (TsHttpGet(c.url, proxy, ua, c.conn, c.recv, body, r)) {
-            if (TsParseManifest(body, info, err)) {
-                channelUsed = c.name;
-                netFail = false;
-                return true;
+            TsUpdateInfo cur;
+            std::wstring perr;
+            if (TsParseManifest(body, cur, perr)) {
+                anyHttp = true;
+                // 记录版本最高的清单：某个镜像可能返回缓存里的旧版本，
+                // 不能因为“第一个成功”就停下，否则检查更新会一直显示已是最新。
+                if (!haveBest || TsCompareVersion(cur.version.c_str(), best.version.c_str()) > 0) {
+                    best = cur;
+                    bestCh = c.name;
+                    haveBest = true;
+                }
+                // 已经不比当前版本旧，直接用；否则继续找更新的一条
+                if (!curVer || !*curVer || TsCompareVersion(cur.version.c_str(), curVer) >= 0) {
+                    info = cur;
+                    channelUsed = c.name;
+                    netFail = false;
+                    return true;
+                }
+                continue;
             }
             anyHttp = true;
-            lastErr = c.name + L"：" + err;
+            lastErr = c.name + L"：" + perr;
             continue;
         }
         if (r.status != 0) anyHttp = true;
         lastErr = c.name + L"：" + (r.err.empty() ? L"未知错误" : r.err);
         TsUpdateLog("manifest via %s failed: %s", TsNarrow(c.name).c_str(),
                     TsNarrow(r.err).c_str());
+    }
+    if (haveBest) {          // 所有通道都只给得出旧版本时，至少返回最高的一条
+        info = best;
+        channelUsed = bestCh;
+        netFail = false;
+        return true;
     }
     netFail = !anyHttp;
     // 只展示最后一个通道会让人误以为"只有它坏了"，改成汇总

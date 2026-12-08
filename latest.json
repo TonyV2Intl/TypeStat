@@ -1,8 +1,8 @@
 {
   "version": "0.5.6",
   "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.6/TypeStat-0.5.6-win64.zip",
-  "changelog": "修复更新后统计不计数：TSF 初始化只依赖线程定时器、部分宿主不派发 WM_TIMER，state 永远停在初始化中；现加 1 秒同步兜底。另修复进程名缓冲区 12 字节导致 WindowsTerminal.exe 等长名字应用匹配不上白名单的问题。升级后请重启要统计的应用或重启电脑，旧 DLL 才会换新。",
-  "sha256": "7c84ffb946f4faa877cd379b011d7b6439b0f38a4f375a978e8248e962c2bd0e",
-  "size": 1709180,
+  "changelog": "修复更新后统计不计数：TSF 初始化只依赖线程定时器、部分宿主不派发 WM_TIMER，state 永远停在初始化中；现加 1 秒同步兜底。另修复进程名缓冲区 12 字节导致 WindowsTerminal.exe 等长名字应用匹配不上白名单、jsDelivr 缓存旧清单导致检查不到新版本。升级后请重启要统计的应用或重启电脑，旧 DLL 才会换新。",
+  "sha256": "f64baaec417dc1373bf6f992831ed987bf65d5a1ab574a527c89324e924c8b50",
+  "size": 1709951,
   "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.6"
 }
