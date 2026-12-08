@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.2"
-#define TS_UI_VER_W  L"0.5.2"
+#define TS_UI_VER    "0.5.3"
+#define TS_UI_VER_W  L"0.5.3"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -235,6 +235,13 @@ static inline float S(float v) { return v * g_scale; }
 static inline RectF P(const RectF& r) {
     return RectF(S(r.X), S(r.Y), S(r.Width), S(r.Height));
 }
+
+// 逻辑客户区尺寸（DIP，96 DPI 下的像素）是窗口几何的唯一权威：
+// 物理尺寸恒等于 逻辑 × DPI。0.5.2 及更早只存"物理像素"，切换缩放后窗口
+// 物理大小不变而绘制按新 DPI 放大，逻辑可视区越来越小——300% 时只剩
+// 327×220，设置页自然"只剩一个标题"。
+static float g_logW = 980.f;
+static float g_logH = 660.f;
 
 static Font* g_fTitle = nullptr;
 static Font* g_fSub = nullptr;
@@ -839,14 +846,20 @@ static void SaveWinPos(HWND h) {
     static const wchar_t* names[4] = { L"WinX", L"WinY", L"WinW", L"WinH" };
     for (int i = 0; i < 4; ++i)
         RegSetValueExW(k, names[i], 0, REG_DWORD, (const BYTE*)&v[i], sizeof(DWORD));
-    // 一起记录 DPI：换到不同缩放的显示器后按比例还原逻辑尺寸，而不是沿用物理像素
+    // 逻辑尺寸单独存：换缩放后按"逻辑尺寸 × 新 DPI"重建窗口，物理像素只作参考。
+    // WinDpi 记录保存时窗口所在显示器的 DPI，供 0.5.2 及更早的记录换算。
     DWORD dpi = WinDpi(h);
     RegSetValueExW(k, L"WinDpi", 0, REG_DWORD, (const BYTE*)&dpi, sizeof(DWORD));
+    DWORD lw = (DWORD)(g_logW + 0.5f), lh = (DWORD)(g_logH + 0.5f);
+    RegSetValueExW(k, L"LogW", 0, REG_DWORD, (const BYTE*)&lw, sizeof(DWORD));
+    RegSetValueExW(k, L"LogH", 0, REG_DWORD, (const BYTE*)&lh, sizeof(DWORD));
     RegCloseKey(k);
 }
 
-static bool LoadWinPos(RECT& out, UINT& dpiOut) {
+// logW/logH 返回 0 表示"旧记录没有逻辑尺寸"，调用方用默认 980×660 重建。
+static bool LoadWinPos(RECT& out, UINT& dpiOut, float& logW, float& logH) {
     HKEY k;
+    logW = 0.f; logH = 0.f;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI",
                       0, KEY_READ, &k) != ERROR_SUCCESS) return false;
     DWORD v[4] = { 0, 0, 0, 0 }, sz = sizeof(DWORD);
@@ -858,6 +871,12 @@ static bool LoadWinPos(RECT& out, UINT& dpiOut) {
     DWORD dpi = 0, dsz = sizeof(DWORD);
     if (RegQueryValueExW(k, L"WinDpi", nullptr, nullptr, (BYTE*)&dpi, &dsz)
             != ERROR_SUCCESS || dsz != sizeof(DWORD)) dpi = 0;
+    DWORD lw = 0, lh = 0, lsz = sizeof(DWORD);
+    bool hasLog = RegQueryValueExW(k, L"LogW", nullptr, nullptr, (BYTE*)&lw, &lsz)
+                      == ERROR_SUCCESS && lsz == sizeof(DWORD);
+    lsz = sizeof(DWORD);
+    hasLog = hasLog && RegQueryValueExW(k, L"LogH", nullptr, nullptr, (BYTE*)&lh, &lsz)
+                      == ERROR_SUCCESS && lsz == sizeof(DWORD);
     RegCloseKey(k);
     if (!ok) return false;
     dpiOut = dpi;
@@ -867,6 +886,15 @@ static bool LoadWinPos(RECT& out, UINT& dpiOut) {
     out.bottom = out.top + (LONG)v[3];
     // 明显坏值（未保存过/被写坏）直接回退默认布局
     if (v[2] < 400 || v[3] < 300 || v[2] > 20000 || v[3] > 20000) return false;
+    if (hasLog && lw >= 640 && lw <= 4000 && lh >= 420 && lh <= 3000) {
+        logW = (float)lw; logH = (float)lh;
+    }
+    // 没有 LogW/LogH：0.5.2 之前存的是物理像素，换算成逻辑尺寸仅供日志参考，
+    // 是否采用由调用方决定（被高 DPI 压扁过的尺寸不可信）。
+    else if (dpi >= 96) {
+        logW = (float)v[2] * 96.f / (float)dpi;
+        logH = (float)v[3] * 96.f / (float)dpi;
+    }
     return true;
 }
 
@@ -1400,7 +1428,10 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
                 (double)w, (double)vh, twoCol ? 1 : 0, (double)leftW, (double)rightW,
                 (double)avail, (double)contentH);
 
-    g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, avail + 4.f));
+    // 可视区可能被挤得很矮（小屏 + 高缩放），裁剪高度给个下限，
+    // 免得 GDI+ 收到负高度后整页画不出来——宁可可滚动，也不要白屏。
+    float clipH = avail > 8.f ? avail + 4.f : 8.f;
+    g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, clipH));
     float yL = top - g_setScroll;
     float yR = twoCol ? (top - g_setScroll) : (yL + leftH + gap);
 
@@ -2279,6 +2310,59 @@ static void AdjustWinRect(RECT* r, DWORD style, UINT dpi) {
     else AdjustWindowRectEx(r, style, FALSE, 0);
 }
 
+// 客户区尺寸 -> 窗口外框尺寸（含边框/标题栏，按 DPI 计算）
+static void ClientToOuter(int cw, int ch, UINT dpi, int& ww, int& wh) {
+    RECT r = {0, 0, cw, ch};
+    AdjustWinRect(&r, WS_OVERLAPPEDWINDOW, dpi);
+    ww = r.right - r.left;
+    wh = r.bottom - r.top;
+}
+
+static void ApplyDpi(HWND h);
+
+static bool g_fitting = false;              // 防止 SetWindowPos 触发的 WM_DPICHANGED 递归
+static int g_szMoveW = 0, g_szMoveH = 0;    // WM_ENTERSIZEMOVE 时的客户区尺寸
+
+// 按"逻辑尺寸 × 当前 DPI"重建窗口大小，并限制在所在显示器的工作区内。
+// DPI 变化时必须走这里：系统给的建议矩形只保证物理尺寸不变，而我们要的是
+// 逻辑尺寸不变；否则缩放倍率越高，可视的逻辑空间越小。
+static void FitToLogical(HWND h, bool keepCenter) {
+    if (!h || g_fitting || IsIconic(h) || IsZoomed(h)) return;
+    ApplyDpi(h);                       // 字体/缩放系数先与新 DPI 对齐
+    UINT dpi = (g_dpiTest >= 96) ? g_dpiTest : WinDpi(h);
+    float sc = (float)dpi / 96.f;
+    HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    const int waW = mi.rcWork.right - mi.rcWork.left;
+    const int waH = mi.rcWork.bottom - mi.rcWork.top;
+
+    int cw = (int)(g_logW * sc + 0.5f), ch = (int)(g_logH * sc + 0.5f);
+    int ww = 0, wh = 0;
+    ClientToOuter(cw, ch, dpi, ww, wh);
+    if (ww > waW) ww = waW;
+    if (wh > waH) wh = waH;
+
+    RECT cur;
+    GetWindowRect(h, &cur);
+    int x = keepCenter ? (cur.left + cur.right - ww) / 2 : cur.left;
+    int y = keepCenter ? (cur.top + cur.bottom - wh) / 2 : cur.top;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    if (x > mi.rcWork.right - ww) x = mi.rcWork.right - ww;
+    if (y > mi.rcWork.bottom - wh) y = mi.rcWork.bottom - wh;
+
+    if (cur.left == x && cur.top == y &&
+        cur.right - cur.left == ww && cur.bottom - cur.top == wh)
+        return;
+    g_fitting = true;
+    SetWindowPos(h, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    g_fitting = false;
+    TsUpdateLog("fit dpi=%u log=%.0fx%.0f win=%dx%d wa=%dx%d",
+                dpi, (double)g_logW, (double)g_logH, ww, wh, waW, waH);
+}
+
 static void ApplyDpi(HWND h) {
     UINT dpi = g_dpiTest >= 96 ? g_dpiTest : WinDpi(h);
     if (dpi == g_dpi && g_fTitle) return;
@@ -2296,8 +2380,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ApplyDpi(h);
         {
             RECT cr; GetClientRect(h, &cr);
-            TsUpdateLog("ui start: dpi=%u scale=%.2f client=%ldx%ld",
-                        g_dpi, (double)g_scale, (long)cr.right, (long)cr.bottom);
+            TsUpdateLog("ui start: dpi=%u scale=%.2f log=%.0fx%.0f client=%ldx%ld",
+                        g_dpi, (double)g_scale, (double)g_logW, (double)g_logH,
+                        (long)cr.right, (long)cr.bottom);
         }
         // 首次 1.2s 拉数据（开窗不阻塞），之后回到 10s 自动刷新
         SetTimer(h, 1, 1200, nullptr);
@@ -2308,24 +2393,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         RECT* sug = (RECT*)lp;
         ApplyDpi(h);
-        if (sug) {
-            // 只在系统建议的矩形确实不同时才移动：某些驱动会重复投递
-            // WM_DPICHANGED，无条件 SetWindowPos 会形成"改尺寸→再通知"的循环。
-            RECT cur;
-            if (!GetWindowRect(h, &cur) || !EqualRect(&cur, sug))
-                SetWindowPos(h, nullptr, sug->left, sug->top,
-                             sug->right - sug->left, sug->bottom - sug->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        // 系统的建议矩形保持"物理尺寸不变"，在高缩放上会把窗口挤成巴掌大
+        // （300% 时 980×660 物理 = 327×220 逻辑）。这里只借它确定落点，
+        // 尺寸一律按逻辑尺寸重建。
+        if (sug) SetWindowPos(h, nullptr, sug->left, sug->top, 0, 0,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        FitToLogical(h, true);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lp;
-        RECT wa = {0, 0, 1024, 768};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        LONG maxW = wa.right - wa.left, maxH = wa.bottom - wa.top;
+        // 工作区必须取窗口所在显示器：SPI_GETWORKAREA 只返回主屏，副屏会算错
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if (!GetMonitorInfoW(mon, &mi)) {
+            mi.rcWork.left = 0; mi.rcWork.top = 0;
+            mi.rcWork.right = 1024; mi.rcWork.bottom = 768;
+        }
+        LONG maxW = mi.rcWork.right - mi.rcWork.left;
+        LONG maxH = mi.rcWork.bottom - mi.rcWork.top;
         LONG minW = (LONG)S(640.f), minH = (LONG)S(420.f);
         // 高 DPI 小屏上 S(640) 可能比屏幕还宽，最小尺寸不能超过工作区
         if (minW > maxW) minW = maxW;
@@ -2422,10 +2511,35 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_hoverDay != -1) { g_hoverDay = -1; InvalidateRect(h, nullptr, FALSE); }
         return 0;
 
-    // 拖动/缩放结束：立即记忆位置（用户可能随后直接关机）
-    case WM_EXITSIZEMOVE:
+    // 拖动/缩放结束：立即记住"逻辑尺寸"与位置（用户可能随后直接关机）
+    case WM_ENTERSIZEMOVE: {
+        RECT cr = {0, 0, 0, 0};
+        GetClientRect(h, &cr);
+        g_szMoveW = cr.right;
+        g_szMoveH = cr.bottom;
+        return 0;
+    }
+
+    case WM_EXITSIZEMOVE: {
+        RECT cr;
+        GetClientRect(h, &cr);
+        // 只移动不改尺寸时不回写，避免在 300% 这类"窗口顶到工作区"的屏上
+        // 把逻辑尺寸一点点磨小
+        bool resized = (cr.right != g_szMoveW || cr.bottom != g_szMoveH);
+        if (resized && !IsZoomed(h) && !IsIconic(h)) {
+            UINT dpi = WinDpi(h);
+            if (cr.right > 0 && cr.bottom > 0 && dpi >= 96) {
+                float sc = (float)dpi / 96.f;
+                g_logW = (float)cr.right / sc;
+                g_logH = (float)cr.bottom / sc;
+                // 下限与 WM_GETMINMAXINFO 一致，避免存下画不出内容的尺寸
+                if (g_logW < 640.f) g_logW = 640.f;
+                if (g_logH < 420.f) g_logH = 420.f;
+            }
+        }
         SaveWinPos(h);
         return 0;
+    }
 
     case WM_LBUTTONDOWN: {
         float x = (float)(short)LOWORD(lp) / g_scale;
@@ -2601,69 +2715,50 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     wc.lpszClassName = kClass;
     if (!RegisterClassExW(&wc)) { GdiplusShutdown(gdip); return 1; }
 
-    // 默认 980×660 是「逻辑像素」，必须按当前 DPI 换算成物理像素。
-    // 之前直接拿 980×660 当物理尺寸，200% 缩放下只剩 490×330 逻辑空间，
-    // 设置页卡片因此被挤成半屏、内容显示不全。
-    UINT sysDpi = SysDpi();
-    g_scale = (float)sysDpi / 96.f;
-    RECT wa = {0, 0, 1024, 768};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int cw = (int)(S(980.f) + 0.5f), ch = (int)(S(660.f) + 0.5f);
-    RECT probe = {0, 0, cw, ch};
-    AdjustWinRect(&probe, WS_OVERLAPPEDWINDOW, sysDpi);
-    int maxW = (wa.right - wa.left) - 8;
-    int maxH = (wa.bottom - wa.top) - 8;
-    int frameW = (probe.right - probe.left) - cw;
-    int frameH = (probe.bottom - probe.top) - ch;
-    if (cw + frameW > maxW) cw = maxW - frameW;
-    if (ch + frameH > maxH) ch = maxH - frameH;
-    // 最小逻辑尺寸 640×420，但不能超过工作区（高 DPI 小屏放不下）
-    int minCw = (int)(S(640.f) + 0.5f), minCh = (int)(S(420.f) + 0.5f);
-    if (minCw > maxW - frameW) minCw = maxW - frameW;
-    if (minCh > maxH - frameH) minCh = maxH - frameH;
-    if (cw < minCw) cw = minCw;
-    if (ch < minCh) ch = minCh;
-    if (cw < 200) cw = 200;
-    if (ch < 200) ch = 200;
-
-    RECT r = {0, 0, cw, ch};
-    AdjustWinRect(&r, WS_OVERLAPPEDWINDOW, sysDpi);
-    // 居中放到工作区内（CW_USEDEFAULT 会按"级联"摆放，容易压到任务栏）
-    int ww = r.right - r.left, wh = r.bottom - r.top;
-    int wx = wa.left + ((wa.right - wa.left) - ww) / 2;
-    int wy = wa.top + ((wa.bottom - wa.top) - wh) / 2;
-    if (wx < wa.left) wx = wa.left;
-    if (wy < wa.top) wy = wa.top;
-
-    // 窗口位置记忆：恢复上次外框 (x,y,w,h)。ClampWinRect 校验失败（拔副屏、
-    // 改分辨率后原坐标落在屏幕外）就保持默认居中，宁可回到起点也不丢窗口。
+    // 窗口几何以「逻辑尺寸」为准（默认 980×660 DIP），物理尺寸 = 逻辑 × DPI。
+    // 0.5.2 及更早把物理像素当尺寸存，切到高缩放后窗口不长大、绘制却按新
+    // DPI 放大，可视的逻辑空间越来越小（300% 只剩 327×220），设置页就只剩标题。
     RECT saved;
     UINT savedDpi = 0;
-    bool useSaved = LoadWinPos(saved, savedDpi);
-    if (useSaved && savedDpi == 0) {
-        // 0.5.0 及更早只存物理像素，没有 WinDpi。若存下的尺寸比当前 DPI 的
-        // 最小逻辑尺寸还小，基本可以断定是"高缩放下存的小窗"，直接放弃恢复，
-        // 否则升级到 0.5.1 后仍然会是半屏。
-        LONG sw = saved.right - saved.left, sh = saved.bottom - saved.top;
-        if (sw < (LONG)S(640.f) || sh < (LONG)S(420.f)) useSaved = false;
+    float savedW = 0.f, savedH = 0.f;
+    bool useSaved = LoadWinPos(saved, savedDpi, savedW, savedH);
+    // 只有带 LogW/LogH 的新记录才可信；旧记录可能正是被压扁后写回去的那个
+    // 巴掌窗口，一律用默认尺寸重建，位置仍然沿用。
+    if (useSaved && savedW >= 640.f && savedH >= 420.f) {
+        g_logW = savedW;
+        g_logH = savedH;
+        if (g_logW > 1920.f) g_logW = 1920.f;
+        if (g_logH > 1200.f) g_logH = 1200.f;
     }
+
+    UINT sysDpi = SysDpi();
+    g_scale = (float)sysDpi / 96.f;
+
+    // 工作区优先取上次窗口所在显示器，否则主屏
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = useSaved ? MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST)
+                            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        mi.rcWork.left = 0; mi.rcWork.top = 0;
+        mi.rcWork.right = 1024; mi.rcWork.bottom = 768;
+    }
+    const int waW = mi.rcWork.right - mi.rcWork.left;
+    const int waH = mi.rcWork.bottom - mi.rcWork.top;
+
+    int cw = (int)(g_logW * g_scale + 0.5f), ch = (int)(g_logH * g_scale + 0.5f);
+    int ww = 0, wh = 0;
+    ClientToOuter(cw, ch, sysDpi, ww, wh);
+    if (ww > waW) ww = waW;
+    if (wh > waH) wh = waH;
+
+    // 默认居中（CW_USEDEFAULT 会按"级联"摆放，容易压到任务栏）；有记忆用记忆坐标
+    int wx = mi.rcWork.left + (waW - ww) / 2;
+    int wy = mi.rcWork.top + (waH - wh) / 2;
     if (useSaved) {
-        // 上次保存时的缩放与当前不同：按比例还原逻辑尺寸。
-        // 例如 100% 下存的 980×660，在 200% 屏幕上应变成 1960×1320。
-        if (savedDpi && savedDpi != sysDpi) {
-            double f = (double)sysDpi / (double)savedDpi;
-            LONG l = saved.left, t = saved.top;
-            LONG w0 = saved.right - saved.left, h0 = saved.bottom - saved.top;
-            saved.left   = (LONG)(l * f);
-            saved.top    = (LONG)(t * f);
-            saved.right  = saved.left + (LONG)(w0 * f);
-            saved.bottom = saved.top  + (LONG)(h0 * f);
-        }
-        if (ClampWinRect(saved)) {
-            wx = saved.left;  wy = saved.top;
-            ww = saved.right - saved.left;
-            wh = saved.bottom - saved.top;
-        }
+        // 只复用坐标，尺寸已经按逻辑尺寸重算；坐标越界时 ClampWinRect 会拉回来
+        RECT want = { saved.left, saved.top, saved.left + ww, saved.top + wh };
+        if (ClampWinRect(want)) { wx = want.left; wy = want.top; }
     }
 
     HWND h = CreateWindowExW(0, kClass, L"TypeStat 打字统计", WS_OVERLAPPEDWINDOW,
@@ -2671,6 +2766,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
                              nullptr, nullptr, inst, nullptr);
     if (!h) { GdiplusShutdown(gdip); return 1; }
     ApplyTheme(h);            // 客户区配色 + DWM 深色标题栏（跟随系统当前主题）
+
+    // 建窗之后才拿得到"窗口实际所在显示器"的 DPI，按逻辑尺寸再校正一次
+    FitToLogical(h, false);
 
     ShowWindow(h, show);
     UpdateWindow(h);

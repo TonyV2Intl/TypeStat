@@ -1,8 +1,8 @@
 {
-  "version": "0.5.2",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.2/TypeStat-0.5.2-win64.zip",
-  "changelog": "设置页改为自适应两列：200% 缩放下一屏显示全部设置。更新通道修复：自动读取系统代理（Clash / v2ray 开启系统代理即可生效），清单通道扩到 8 条、下载镜像扩到 5 个，失败提示更明确。",
-  "sha256": "2c564512ede59c5280eb3a515796845f4a2427555e5ceaf40894cec96eff87c1",
-  "size": 1704616,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.2"
+  "version": "0.5.3",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.3/TypeStat-0.5.3-win64.zip",
+  "changelog": "修复高缩放（125%/200%/300%）下窗口不跟随 DPI 变大、设置页能看到的范围越来越小的问题：窗口几何改为「逻辑尺寸 × DPI」，旧的窗口尺寸记录自动作废。",
+  "sha256": "6aa540dfbfe51162cabee1e75d3fa8542ab8c6b25af80ac2786e004b1363d50e",
+  "size": 1705483,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.3"
 }
