@@ -632,11 +632,16 @@ inline bool TsDownloadPackage(const TsUpdateInfo& info, const std::wstring& prox
         if (prefer && *prefer)
             for (int i = 0; i < TsMirrorCount(); ++i)
                 if (!_wcsicmp(prefer, TsMirrorAt(i).id)) { first = i; break; }
+        // 镜像会对 release 资产的 URL 做缓存：刚发布的包可能先返回上一版
+        // （sha 校验会失败，然后白白丢掉这个镜像）。带一个时间戳参数强制回源，
+        // GitHub 侧会忽略 query，实测 gh-proxy 也会原样透传。
+        wchar_t bust[40];
+        swprintf_s(bust, L"?t=%llu", (unsigned long long)GetTickCount64());
         auto add = [&](int i) {
             const TsMirrorDef& m = TsMirrorAt(i);
             if (m.direct) { urls.push_back(info.url); return; }
             if (!m.dlPrefix) return;              // jsDelivr 不代理 release 资产
-            urls.push_back(std::wstring(m.dlPrefix) + info.url);
+            urls.push_back(std::wstring(m.dlPrefix) + info.url + bust);
         };
         if (first >= 0) add(first);
         for (int i = 0; i < TsMirrorCount(); ++i)

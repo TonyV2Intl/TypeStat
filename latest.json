@@ -2,7 +2,7 @@
   "version": "0.5.7",
   "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.7/TypeStat-0.5.7-win64.zip",
   "changelog": "更新镜像源可选择：设置页「软件更新」卡新增「网络设置」二级页，代理与 7 个镜像源（默认 gh-proxy）集中在这里；默认顺序改为 gh-proxy 优先，下载不再先等 GitHub 直连超时。所选源失败会自动回退其他通道。",
-  "sha256": "105590d770ef13ed6d7cfbfa31a30060a1ed58cd99b90ad2c18054bc0cd7e712",
-  "size": 1717282,
+  "sha256": "dc4fffbb759d18daaf769215e955023d84c2d70566903ed76752ce7ef7951cb3",
+  "size": 1717422,
   "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.7"
 }

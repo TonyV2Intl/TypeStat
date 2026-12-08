@@ -42,7 +42,8 @@
 - **清单顺序**：默认 `gh-proxy → ghfast → ghproxy.net → gh.llkk → gitmirror → jsDelivr → GitHub`，首选源提到最前，其余按默认顺序兜底；
 - **下载顺序**：同样从首选源开始，GitHub 直连从"第一个试"改成"最后一个兜底"（原来每次都要白等 5 秒）；
 - 清单仍然取**所有成功通道里版本最高的一条**，jsDelivr 继续带时间戳绕开 `@main` 长缓存；
-- 安装包照旧做 size + SHA-256 校验，镜像返回错误内容会继续换下一个。
+- 安装包照旧做 size + SHA-256 校验，镜像返回错误内容会继续换下一个；
+- 镜像下载地址带时间戳参数，强制回源，避免刚发布的包被镜像缓存成上一版。
 
 ## 四、配置兼容
 
@@ -59,16 +60,17 @@
 设置页点「检查更新 → 立即更新」，或手动下载覆盖安装，数据目录不动。
 
 - 安装包：`TypeStat-0.5.7-win64.zip`
-- 大小：`1717282` 字节
+- 大小：`1717422` 字节
 - SHA-256：
 
 ```
-105590d770ef13ed6d7cfbfa31a30060a1ed58cd99b90ad2c18054bc0cd7e712
+dc4fffbb759d18daaf769215e955023d84c2d70566903ed76752ce7ef7951cb3
 ```
 
 ## 七、组件哈希
 
 | 文件 | SHA-256 |
 |---|---|
-| `TypeStatUI.exe` | `107ef193c0503743cb78c138f58146fd5c5bb999bdf96e71622b2c1fe9ba19eb` |
+| `TypeStatUI.exe` | `242fa1cf23781c760d10a1a297ec9f56ad82c2a797719d927068eb5fa3f87574` |
 | `TypeStatServer.exe` | `c1101bda8550106636c0c0bb8071ab2f787f49d552144388f6e55c3962d47014` |
+| `TypeStatUpdater.exe` | `050ee00bbc8eb721487bf57fcc14017438f47f6137ea2f669ae14c4b1f03e96d` |
