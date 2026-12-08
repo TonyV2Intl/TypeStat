@@ -31,7 +31,7 @@
 #include "common.h"
 #include "sqlite3.h"
 
-#define TS_SERVER_VER "0.5.6"
+#define TS_SERVER_VER "0.5.7"
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------
@@ -655,10 +655,11 @@ static bool NewAppModeValid(const std::string& m) {
     return false;
 }
 
-// 读 [general] 段：newapp 与 proxy 一起取，避免同一文件读两遍
-static void ConfigReadGeneral(std::string& mode, std::string& proxy) {
+// 读 [general] 段：newapp / proxy / mirror 一起取，避免同一文件读三遍
+static void ConfigReadGeneral(std::string& mode, std::string& proxy, std::string& mirror) {
     mode = "notify";
     proxy.clear();
+    mirror.clear();
     wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
@@ -689,19 +690,39 @@ static void ConfigReadGeneral(std::string& mode, std::string& proxy) {
         for (auto& ch : k) ch = (char)tolower((unsigned char)ch);
         if (k == "newapp" && NewAppModeValid(v)) mode = v;
         else if (k == "proxy") proxy = v;
+        else if (k == "mirror") mirror = v;
     }
 }
 
 static std::string ConfigReadNewApp() {
-    std::string mode, proxy;
-    ConfigReadGeneral(mode, proxy);
+    std::string mode, proxy, mirror;
+    ConfigReadGeneral(mode, proxy, mirror);
     return mode;
 }
 
 static std::string ConfigReadProxy() {
-    std::string mode, proxy;
-    ConfigReadGeneral(mode, proxy);
+    std::string mode, proxy, mirror;
+    ConfigReadGeneral(mode, proxy, mirror);
     return proxy;
+}
+
+// 更新镜像源：空 = 没设置过（按 gh-proxy 处理），未知值同样回落到默认，
+// 免得手改配置写错一个字符就再也检查不到更新。
+static std::string ConfigReadMirror() {
+    std::string mode, proxy, mirror;
+    ConfigReadGeneral(mode, proxy, mirror);
+    static const char* kIds[] = {"ghproxy", "ghfast", "ghproxy.net", "gh.llkk",
+                                 "gitmirror", "jsdelivr", "github"};
+    for (const char* id : kIds) if (mirror == id) return mirror;
+    return "ghproxy";
+}
+
+static bool MirrorValid(const std::string& m) {
+    static const char* kIds[] = {"ghproxy", "ghfast", "ghproxy.net", "gh.llkk",
+                                 "gitmirror", "jsdelivr", "github"};
+    if (m.empty()) return true;
+    for (const char* id : kIds) if (m == id) return true;
+    return false;
 }
 
 // 代理地址只接受 host:port（可选 http:// 前缀）。WinHTTP 不支持 SOCKS，
@@ -730,14 +751,16 @@ static bool CleanProxy(std::string& s) {
 }
 
 static bool ConfigWrite(const std::vector<std::string>& list, const std::string& newapp,
-                        const std::string& proxy) {
+                        const std::string& proxy, const std::string& mirror) {
     wchar_t path[MAX_PATH]; ConfigPath(path, MAX_PATH);
     std::string s = "# TypeStat 配置\r\n"
                     "# newapp: auto=自动统计所有应用 / notify=新应用提醒 / off=仅统计名单\r\n"
                     "# proxy:  检查更新用的 HTTP 代理，如 127.0.0.1:7890；留空直连\r\n"
+                    "# mirror: 更新镜像源（ghproxy/ghfast/ghproxy.net/gh.llkk/gitmirror/jsdelivr/github）\r\n"
                     "[general]\r\n"
                     "newapp=" + newapp + "\r\n"
                     "proxy=" + proxy + "\r\n"
+                    "mirror=" + mirror + "\r\n"
                     "\r\n"
                     "# 一行一个 exe 名，不区分大小写；在设置页修改后立即生效\r\n"
                     "[whitelist]\r\n";
@@ -755,19 +778,25 @@ static bool ConfigWrite(const std::vector<std::string>& list, const std::string&
 }
 
 static bool ConfigWriteList(const std::vector<std::string>& list) {
-    return ConfigWrite(list, ConfigReadNewApp(), ConfigReadProxy());
+    return ConfigWrite(list, ConfigReadNewApp(), ConfigReadProxy(), ConfigReadMirror());
 }
 
 static bool ConfigWriteNewApp(const std::string& mode) {
     std::vector<std::string> wl;
     ConfigReadList(wl);
-    return ConfigWrite(wl, mode, ConfigReadProxy());
+    return ConfigWrite(wl, mode, ConfigReadProxy(), ConfigReadMirror());
 }
 
 static bool ConfigWriteProxy(const std::string& proxy) {
     std::vector<std::string> wl;
     ConfigReadList(wl);
-    return ConfigWrite(wl, ConfigReadNewApp(), proxy);
+    return ConfigWrite(wl, ConfigReadNewApp(), proxy, ConfigReadMirror());
+}
+
+static bool ConfigWriteMirror(const std::string& mirror) {
+    std::vector<std::string> wl;
+    ConfigReadList(wl);
+    return ConfigWrite(wl, ConfigReadNewApp(), ConfigReadProxy(), mirror);
 }
 
 // 白名单字符集：小写字母、数字、点、下划线、连字符；必须短于事件里的 12 字节
@@ -906,12 +935,14 @@ static std::string SettingsJson() {
     const char* mode = AutostartMode();
     std::string newapp = ConfigReadNewApp();
     std::string proxy = ConfigReadProxy();
+    std::string mirror = ConfigReadMirror();
     std::string s;
     Appendf(s, "{\"ok\":true,\"paused\":%s,\"retention_days\":%d,"
                "\"autostart\":{\"enabled\":%s,\"mode\":\"%s\"},\"newapp\":\"%s\","
-               "\"proxy\":\"%s\",\"whitelist\":[",
+               "\"proxy\":\"%s\",\"mirror\":\"%s\",\"whitelist\":[",
             PausedNow() ? "true" : "false", RetentionDays(),
-            strcmp(mode, "none") ? "true" : "false", mode, newapp.c_str(), proxy.c_str());
+            strcmp(mode, "none") ? "true" : "false", mode, newapp.c_str(), proxy.c_str(),
+            mirror.c_str());
     for (size_t i = 0; i < wl.size(); ++i)
         Appendf(s, "%s\"%s\"", i ? "," : "", wl[i].c_str());
     Appendf(s, "]}");
@@ -1137,6 +1168,29 @@ static void HandleClient(SOCKET c) {
                 return;
             }
             Log("proxy=%s", proxy.empty() ? "(none)" : proxy.c_str());
+            Respond(c, 200, SettingsJson());
+            return;
+        }
+
+        if (path == "/api/settings/mirror") {
+            std::string mirror;
+            if (!JsonStrField(body, "mirror", mirror)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"need mirror\"}");
+                return;
+            }
+            if (!MirrorValid(mirror)) {
+                if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+                Respond(c, 400, "{\"ok\":false,\"error\":\"unknown mirror\"}");
+                return;
+            }
+            bool ok = ConfigWriteMirror(mirror);
+            if (g_cfgMtx) ReleaseMutex(g_cfgMtx);
+            if (!ok) {
+                Respond(c, 500, "{\"ok\":false,\"error\":\"write config failed\"}");
+                return;
+            }
+            Log("mirror=%s", mirror.c_str());
             Respond(c, 200, SettingsJson());
             return;
         }

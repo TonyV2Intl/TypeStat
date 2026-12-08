@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.6"
-#define TS_UI_VER_W  L"0.5.6"
+#define TS_UI_VER    "0.5.7"
+#define TS_UI_VER_W  L"0.5.7"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -177,13 +177,14 @@ struct SettingsState {
     int  retention = 365;
     std::wstring newapp = L"notify";   // auto / notify / off
     std::wstring proxy;                // 更新用 HTTP 代理，空=直连
+    std::wstring mirror = L"ghproxy";  // 更新镜像源（TsMirrorDef::id）
     std::wstring mode;
     std::vector<std::wstring> wl;
     std::wstring err;
     unsigned long long errTick = 0;
 };
 static SettingsState g_set;
-static int          g_view = 0;        // 0=统计 1=设置 2=应用详情
+static int          g_view = 0;        // 0=统计 1=设置 2=应用详情 3=网络设置
 static int          g_rangeIdx = 0;    // 统计页时间范围（kRangeApi 下标）
 static std::wstring g_edit;            // 添加白名单的输入框
 static bool         g_editFocus = false;
@@ -193,6 +194,8 @@ static float        g_setScroll = 0.f; // 设置页滚动偏移
 static float        g_setMaxScroll = 0.f;
 static std::wstring g_proxyEdit;       // 网络代理输入框
 static bool         g_proxyFocus = false;
+static float        g_netScroll = 0.f;    // 网络设置页滚动偏移
+static float        g_netMaxScroll = 0.f;
 
 // ---------- 应用详情页 ----------
 struct AppDetail {
@@ -411,6 +414,9 @@ static void FillSettings(const JVal& root) {
     if (na && na->t == JVal::STR) g_set.newapp = na->asW();
     const JVal* px = root.get("proxy");
     if (px && px->t == JVal::STR) g_set.proxy = px->asW();
+    const JVal* mi = root.get("mirror");
+    if (mi && mi->t == JVal::STR && TsMirrorValid(mi->asW().c_str()))
+        g_set.mirror = mi->asW();
     if (!g_proxyFocus) g_proxyEdit = g_set.proxy;
     const JVal* wl = root.get("whitelist");
     if (wl && wl->t == JVal::ARR) {
@@ -470,6 +476,7 @@ struct UpdateState {
     volatile LONG busy = 0;
     volatile LONG haveInfo = 0;
     std::wstring proxy;
+    std::wstring src;             // 本次检查/下载使用的镜像源 id
     std::wstring ver, changelog, url, sha, err, stage, pageUrl, zipPath;
     unsigned long long size = 0;
     unsigned long long got = 0;
@@ -598,12 +605,12 @@ static void UpdAttemptCb(void*, int mirror) {
 static DWORD WINAPI UpdCheckThread(LPVOID param) {
     bool manual = param != nullptr;
     TsUpdateInfo info;
-    std::wstring err, used, stage, proxy;
-    UpdLock(); proxy = g_upd.proxy; UpdUnlock();
+    std::wstring err, used, stage, proxy, mirror;
+    UpdLock(); proxy = g_upd.proxy; mirror = g_upd.src; UpdUnlock();
 
     bool netFail = false;
     bool ok = TsFetchLatest(proxy, L"TypeStat/" TS_UI_VER_W, info, err, netFail, used, stage,
-                               TS_UI_VER_W);
+                            TS_UI_VER_W, mirror.c_str());
     if (!ok) {
         UpdLock();
         g_upd.err = err;
@@ -640,7 +647,7 @@ static DWORD WINAPI UpdCheckThread(LPVOID param) {
 
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     TsUpdateInfo info;
-    std::wstring proxy;
+    std::wstring proxy, mirror;
     UpdLock();
     info.version = g_upd.ver;
     info.url = g_upd.url;
@@ -648,6 +655,7 @@ static DWORD WINAPI UpdDownloadThread(LPVOID) {
     info.size = g_upd.size;
     info.page = g_upd.pageUrl;
     proxy = g_upd.proxy;
+    mirror = g_upd.src;
     UpdUnlock();
 
     std::wstring dir = TsDataFile(L"update");
@@ -656,7 +664,8 @@ static DWORD WINAPI UpdDownloadThread(LPVOID) {
     cb.progress = UpdProgressCb;
     TsDownloadOut out;
     bool ok = !dir.empty() &&
-              TsDownloadPackage(info, proxy, L"TypeStat/" TS_UI_VER_W, dir, cb, out);
+              TsDownloadPackage(info, proxy, L"TypeStat/" TS_UI_VER_W, dir,
+                                mirror.c_str(), cb, out);
 
     if (!ok) {
         UpdLock();
@@ -686,6 +695,7 @@ static void StartCheck(bool manual) {
     InterlockedExchange(&g_upd.haveInfo, 0);   // 重新检查后以新结果为准
     UpdLock();
     g_upd.proxy = g_set.proxy;
+    g_upd.src = g_set.mirror;
     g_upd.err.clear();
     g_upd.stage = L"正在获取更新清单…";
     UpdUnlock();
@@ -799,6 +809,15 @@ static void SaveProxy() {
     } else {
         SetErr(err);
     }
+}
+
+// 选源后立即落盘；失败时把错误显示在设置页顶部（和代理一样）。
+static void SaveMirror(const std::wstring& id) {
+    if (!TsMirrorValid(id.c_str())) { SetErr(L"未知的镜像源"); return; }
+    std::string m(id.begin(), id.end());
+    std::string j = "{\"mirror\":\"" + m + "\"}";
+    std::wstring err;
+    if (!PostSetting(L"/api/settings/mirror", j, err)) SetErr(err);
 }
 
 static bool ValidExe(const std::wstring& s) {
@@ -934,6 +953,13 @@ static void DoAction(int id) {
     if (id == 1) { g_view = 0; return; }
     if (id == 2) { g_view = 1; g_setScroll = 0.f; g_proxyFocus = false; LoadSettings(); return; }
     if (id == 3) { g_view = 0; return; }          // 详情页：返回统计
+    if (id == 67) {                               // 更新卡：进入网络设置
+        g_view = 3; g_netScroll = 0.f;
+        g_proxyFocus = false; g_editFocus = false; g_retEditFocus = false;
+        LoadSettings(); return;
+    }
+    if (id == 68) { g_view = 1; g_setScroll = 0.f; g_proxyFocus = false; return; }
+    if (id >= 80 && id <= 86) { SaveMirror(TsMirrorAt(id - 80).id); return; }
     if (id == 41) { g_editFocus = true; g_retEditFocus = false; g_proxyFocus = false; return; }
     if (id == 64) { g_proxyFocus = true; g_retEditFocus = false; g_editFocus = false; return; }
     if (id == 65) { SaveProxy(); return; }
@@ -1400,6 +1426,52 @@ static std::wstring SizeText(unsigned long long bytes) {
     return b;
 }
 
+static const wchar_t* MirrorName(const std::wstring& id) {
+    for (int i = 0; i < TsMirrorCount(); ++i)
+        if (id == TsMirrorAt(i).id) return TsMirrorAt(i).name;
+    return TsMirrorAt(0).name;
+}
+
+// 更新卡底部操作带：发布页 / 网络设置 / 自动检查。
+// 卡片窄（高缩放 + 小屏）时逐级收窄：先换短标签，再压按钮宽度，
+// 避免和右侧"立即更新"压在一起（300% + 1080p 时卡片只有 ~312 逻辑宽）。
+static float UpdateMainW(const RectF& cu) {
+    if (cu.Width < 360.f) return 80.f;
+    if (cu.Width < 460.f) return 88.f;
+    return 100.f;
+}
+
+static void UpdateActions(Graphics& g, const RectF& cu, float by, float bh, bool ac) {
+    const bool tiny = cu.Width < 360.f;
+    const bool narrow = cu.Width < 460.f;
+    const float pubW = tiny ? 64.f : (narrow ? 72.f : 100.f);
+    const float netW = tiny ? 72.f : (narrow ? 80.f : 92.f);
+    const float labW = tiny ? 22.f : (narrow ? 26.f : 124.f);
+    const float inset = (bh < 28.f) ? 16.f : 18.f;
+    float x = cu.X + inset;
+
+    // 极窄时省掉"发布页"（设置页宽度 <360 只出现在 300% + 1080p）：
+    // 发布页入口改到网络设置页标题栏，那里任何宽度都放得下。
+    if (!tiny) {
+        RectF rl(x, by, pubW, bh);
+        DrawBtn(g, rl, narrow ? L"发布页" : L"打开发布页", false);
+        HitAdd(rl, 63);
+        x += pubW + 6.f;
+    }
+
+    RectF rn(x, by, netW, bh);
+    DrawBtn(g, rn, L"网络设置", false);
+    HitAdd(rn, 67);
+    x += netW + 10.f;
+
+    RectF ck(x, by + (bh - 14.f) * 0.5f, 14.f, 14.f);
+    FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
+    StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
+    Txt(g, narrow ? L"自检" : L"启动时自动检查",
+        RectF(x + 18.f, by - 2.f, labW, bh + 4.f), g_fSub, g_theme->textSec);
+    HitAdd(RectF(x - 2.f, by - 2.f, labW + 22.f, bh + 4.f), 66);
+}
+
 static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) {
     const float statusH = 34.f, gapX = 14.f;
     const float avail = vh - statusH - 14.f - top;
@@ -1559,40 +1631,26 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             Txt(g, detail.c_str(), RectF(cu.X + 16.f, cu.Y + 56.f, cu.Width - 32.f, 16.f),
                 g_fAxis, g_theme->textMuted);
 
-            if (ph == UP_DOWNLOADING) {
-                RectF tr(cu.X + 16.f, cu.Y + 74.f, cu.Width - 32.f, 4.f);
-                FillRound(g, tr, 2.f, g_theme->track);
-                int pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
-                if (pct > 0) {
-                    float fw = tr.Width * (float)pct / 1000.f;
-                    if (fw > 2.f) FillRound(g, RectF(tr.X, tr.Y, fw, tr.Height), 2.f, g_theme->accent);
-                }
-            }
-
-            RectF rl(cu.X + 16.f, cu.Y + hU - 32.f, 92.f, 26.f);
-            DrawBtn(g, rl, L"打开发布页", false);
-            HitAdd(rl, 63);
-
-            RectF ck(cu.X + 116.f, cu.Y + hU - 28.f, 14.f, 14.f);
-            FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
-            StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
-            Txt(g, L"自动检查", RectF(cu.X + 136.f, cu.Y + hU - 34.f, 90.f, 26.f),
-                g_fSub, g_theme->textSec);
-            HitAdd(RectF(cu.X + 112.f, cu.Y + hU - 36.f, 118.f, 30.f), 66);
+            // 紧凑卡没地方放进度条（会被操作带压住），百分比已经在 detail 里
+            UpdateActions(g, cu, cu.Y + hU - 34.f, 26.f, ac);
 
             if (ph == UP_AVAIL && !busy) {
-                RectF go(cu.X + cu.Width - 16.f - 92.f, cu.Y + hU - 34.f, 92.f, 28.f);
+                float mw = UpdateMainW(cu);
+                RectF go(cu.X + cu.Width - 16.f - mw, cu.Y + hU - 34.f, mw, 28.f);
                 DrawBtn(g, go, L"立即更新", true);
                 HitAdd(go, 62);
             } else if (ph == UP_ERROR && !busy) {
-                RectF rt(cu.X + cu.Width - 16.f - 92.f, cu.Y + hU - 34.f, 92.f, 28.f);
+                float mw = UpdateMainW(cu);
+                RectF rt(cu.X + cu.Width - 16.f - mw, cu.Y + hU - 34.f, mw, 28.f);
                 DrawBtn(g, rt, L"重试", true);
                 HitAdd(rt, 61);
             }
         } else {
             Txt(g, L"软件更新", RectF(cu.X + 18.f, cu.Y + 12.f, 200.f, 22.f), g_fSection, g_theme->textPri);
-            Txt(g, L"当前版本 v" TS_UI_VER_W L" · 自动检查 / 多通道下载",
-                RectF(cu.X + 18.f, cu.Y + 34.f, cu.Width - 150.f, 18.f), g_fSub, g_theme->textMuted);
+            std::wstring usub = std::wstring(L"当前版本 v" TS_UI_VER_W L" · 镜像 ") +
+                                MirrorName(g_set.mirror);
+            Txt(g, usub.c_str(), RectF(cu.X + 18.f, cu.Y + 34.f, cu.Width - 150.f, 18.f),
+                g_fSub, g_theme->textMuted);
 
             RectF bu(cu.X + cu.Width - 18.f - 96.f, cu.Y + 10.f, 96.f, 30.f);
             if (busy) {
@@ -1616,23 +1674,16 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
             Txt(g, detail.c_str(), RectF(cu.X + 18.f, cu.Y + 92.f, cu.Width - 36.f, 18.f),
                 g_fSub, g_theme->textMuted);
 
-            RectF rl(cu.X + 18.f, cu.Y + 112.f, 108.f, 30.f);
-            DrawBtn(g, rl, L"打开发布页", false);
-            HitAdd(rl, 63);
-
-            RectF ck(cu.X + 140.f, cu.Y + 117.f, 14.f, 14.f);
-            FillRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->bg);
-            StrokeRound(g, ck, 3.f, ac ? g_theme->accent : g_theme->cardBorder, 1.f);
-            Txt(g, L"启动时自动检查", RectF(cu.X + 160.f, cu.Y + 110.f, 124.f, 30.f),
-                g_fSub, g_theme->textSec);
-            HitAdd(RectF(cu.X + 136.f, cu.Y + 110.f, 132.f, 30.f), 66);
+            UpdateActions(g, cu, cu.Y + 112.f, 30.f, ac);
 
             if (ph == UP_AVAIL && !busy) {
-                RectF go(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
+                float mw = UpdateMainW(cu);
+                RectF go(cu.X + cu.Width - 18.f - mw, cu.Y + 112.f, mw, 30.f);
                 DrawBtn(g, go, L"立即更新", true);
                 HitAdd(go, 62);
             } else if (ph == UP_ERROR && !busy) {
-                RectF rt(cu.X + cu.Width - 18.f - 100.f, cu.Y + 112.f, 100.f, 30.f);
+                float mw = UpdateMainW(cu);
+                RectF rt(cu.X + cu.Width - 18.f - mw, cu.Y + 112.f, mw, 30.f);
                 DrawBtn(g, rt, L"重试", true);
                 HitAdd(rt, 61);
             }
@@ -1900,6 +1951,136 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
         if (thumbH < 40.f) thumbH = 40.f;
         if (thumbH > trackH) thumbH = trackH;
         float thumbY = top + (trackH - thumbH) * (g_setScroll / g_setMaxScroll);
+        FillRound(g, RectF(trackX, thumbY, 6.f, thumbH), 3.f, g_theme->textMuted);
+    }
+}
+
+// ---------- 网络设置（二级页） ----------
+// 代理与镜像源只影响「检查更新 / 下载安装包」，和统计无关。
+// 入口放在设置页的更新卡片里，跟更新操作挨着，不再单独占一张卡。
+static void PaintNetwork(Graphics& g, float pad, float top, float w, float vh) {
+    const float statusH = 34.f;
+    const float avail = vh - statusH - 14.f - top;
+
+    // 舒适档整页 392 高；放不下就换紧凑档（316 高），200% + 1080p 也能一屏。
+    const bool compact = avail < 400.f;
+    const float hP = compact ? 88.f : 108.f;
+    const float gap = compact ? 8.f : 12.f;
+
+    // 宽够两列（7 项排 4 行），窄屏单列；单列时靠滚动。
+    const bool twoCol = w >= 440.f;
+    const int cols = twoCol ? 2 : 1;
+    const int rows = (TsMirrorCount() + cols - 1) / cols;
+    const float rowH = compact ? 34.f : 44.f;
+    const float cellGap = 8.f;
+    const float headH = compact ? 52.f : 58.f;
+    const float hM = headH + rows * rowH + (rows - 1) * cellGap + (compact ? 10.f : 14.f);
+
+    const float contentH = hP + gap + hM;
+    g_netMaxScroll = contentH > avail ? contentH - avail : 0.f;
+    if (g_netScroll > g_netMaxScroll) g_netScroll = g_netMaxScroll;
+    if (g_netScroll < 0.f) g_netScroll = 0.f;
+
+    // 和设置页一样：裁剪矩形必须用 P() 换成物理像素，否则高 DPI 下只画左上角
+    float clipH = avail > 8.f ? avail + 4.f : 8.f;
+    g.SetClip(P(RectF(0.f, top - 2.f, w + pad * 2.f, clipH)));
+
+    const float inset = compact ? 16.f : 18.f;
+    float y = top - g_netScroll;
+
+    // 1) HTTP 代理
+    {
+        RectF cp(pad, y, w, hP);
+        SettingsCard(g, cp);
+        Txt(g, L"HTTP 代理", RectF(cp.X + inset, cp.Y + (compact ? 8.f : 10.f), 200.f, 22.f),
+            g_fSection, g_theme->textPri);
+        if (!compact)
+            Txt(g, L"留空则自动使用系统代理；仅支持 HTTP 代理",
+                RectF(cp.X + inset, cp.Y + 33.f, cp.Width - inset * 2.f, 18.f),
+                g_fSub, g_theme->textMuted);
+
+        const float rowY = cp.Y + (compact ? 38.f : 56.f);
+        const float bh = compact ? 28.f : 32.f;
+        RectF pe(cp.X + inset, rowY, cp.Width - inset * 2.f - 84.f, bh);
+        FillRound(g, pe, 8.f, g_theme->bg);
+        StrokeRound(g, pe, 8.f, g_proxyFocus ? g_theme->accent : g_theme->cardBorder,
+                    g_proxyFocus ? 1.6f : 1.f);
+        if (g_proxyEdit.empty() && !g_proxyFocus) {
+            Txt(g, L"如 127.0.0.1:7897（留空自动）",
+                RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height), g_fRow, g_theme->textMuted);
+        } else {
+            std::wstring shown = g_proxyEdit + (g_proxyFocus ? L"|" : L"");
+            Txt(g, shown.c_str(), RectF(pe.X + 10.f, pe.Y, pe.Width - 16.f, pe.Height),
+                g_fRow, g_theme->textPri);
+        }
+        HitAdd(pe, 64);
+
+        RectF ps(cp.X + cp.Width - inset - 74.f, rowY, 74.f, bh);
+        DrawBtn(g, ps, L"保存", true);
+        HitAdd(ps, 65);
+        y += hP + gap;
+    }
+
+    // 2) 更新镜像源（单选）
+    {
+        RectF cm(pad, y, w, hM);
+        SettingsCard(g, cm);
+        Txt(g, L"更新镜像源", RectF(cm.X + inset, cm.Y + (compact ? 8.f : 10.f), 200.f, 22.f),
+            g_fSection, g_theme->textPri);
+        Txt(g, compact ? L"只在下载更新时生效"
+                       : L"优先使用所选源；不可用时自动回退其他通道",
+            RectF(cm.X + inset, cm.Y + (compact ? 30.f : 33.f), cm.Width - inset * 2.f,
+                  compact ? 16.f : 18.f),
+            g_fSub, g_theme->textMuted);
+
+        const float gx = 8.f;
+        const float cw = twoCol ? (cm.Width - inset * 2.f - gx) * 0.5f
+                                : (cm.Width - inset * 2.f);
+        const float gy = cm.Y + headH;
+        for (int i = 0; i < TsMirrorCount(); ++i) {
+            const TsMirrorDef& m = TsMirrorAt(i);
+            const int col = twoCol ? (i % 2) : 0;
+            const int row = twoCol ? (i / 2) : i;
+            // 奇数项时最后一项横跨两列，避免右下角留一个空格子
+            const bool span = twoCol && (i == TsMirrorCount() - 1) && (TsMirrorCount() % 2 == 1);
+            const float cellW = span ? (cw * 2.f + gx) : cw;
+            RectF r(cm.X + inset + col * (cw + gx), gy + row * (rowH + cellGap), cellW, rowH);
+            const bool sel = (g_set.mirror == m.id);
+            FillRound(g, r, 8.f, sel ? g_theme->accentSoft : g_theme->bg);
+            StrokeRound(g, r, 8.f, sel ? g_theme->accent : g_theme->cardBorder,
+                        sel ? 1.4f : 1.f);
+
+            const float cy = r.Y + rowH * 0.5f;
+            const float cx = r.X + (compact ? 14.f : 16.f);
+            FillRound(g, RectF(cx - 5.5f, cy - 5.5f, 11.f, 11.f), 5.5f,
+                      sel ? g_theme->accent : g_theme->cardBorder);
+            if (sel)
+                FillRound(g, RectF(cx - 2.f, cy - 2.f, 4.f, 4.f), 2.f, Color(255, 255, 255, 255));
+
+            const float tx = cx + 14.f;
+            const float tw = r.Width - (tx - r.X) - 10.f;
+            if (compact) {
+                Txt(g, m.name, RectF(tx, r.Y + 6.f, tw, 22.f), g_fRow,
+                    sel ? g_theme->accent : g_theme->textPri);
+            } else {
+                Txt(g, m.name, RectF(tx, r.Y + 5.f, tw, 20.f), g_fRow,
+                    sel ? g_theme->accent : g_theme->textPri);
+                Txt(g, m.host, RectF(tx, r.Y + 24.f, tw, 16.f), g_fAxis, g_theme->textMuted);
+            }
+            HitAdd(r, 80 + i);
+        }
+    }
+
+    g.ResetClip();
+
+    if (g_netMaxScroll > 0.f) {
+        float trackX = pad + w + 8.f;
+        float trackH = avail;
+        FillRound(g, RectF(trackX, top, 6.f, trackH), 3.f, g_theme->track);
+        float thumbH = trackH * avail / contentH;
+        if (thumbH < 40.f) thumbH = 40.f;
+        if (thumbH > trackH) thumbH = trackH;
+        float thumbY = top + (trackH - thumbH) * (g_netScroll / g_netMaxScroll);
         FillRound(g, RectF(trackX, thumbY, 6.f, thumbH), 3.f, g_theme->textMuted);
     }
 }
@@ -2277,7 +2458,17 @@ static void Paint(HWND h, HDC hdc) {
     g_hits.clear();
 
     // 标题区：详情页换成「返回 + 应用名」，其余视图显示主标题
-    if (g_view == 2) {
+    if (g_view == 3) {
+        RectF bk(pad, 14.f, 108.f, 30.f);
+        DrawBtn(g, bk, L"‹ 返回", false);
+        HitAdd(bk, 68);
+        Txt(g, L"网络设置", RectF(pad + 122.f, 12.f, w - 460.f, 34.f), g_fTitle, g_theme->textPri);
+        Txt(g, L"更新下载使用的代理与镜像源", RectF(pad, 46.f, w - 320.f, 20.f),
+            g_fSub, g_theme->textMuted);
+        RectF pg(pad + w - 100.f, 14.f, 100.f, 30.f);
+        DrawBtn(g, pg, L"打开发布页", false);
+        HitAdd(pg, 63);
+    } else if (g_view == 2) {
         RectF bk(pad, 14.f, 108.f, 30.f);
         DrawBtn(g, bk, L"‹ 返回", false);
         HitAdd(bk, 3);
@@ -2303,7 +2494,7 @@ static void Paint(HWND h, HDC hdc) {
         float nx = pad + w - (nw * 2.f + ng);
         RectF b1(nx, 16.f, nw, nh), b2(nx + nw + ng, 16.f, nw, nh);
         DrawBtn(g, b1, L"统计", g_view == 0 || g_view == 2);
-        DrawBtn(g, b2, L"设置", g_view == 1);
+        DrawBtn(g, b2, L"设置", g_view == 1 || g_view == 3);
         HitAdd(b1, 1);
         HitAdd(b2, 2);
     }
@@ -2315,6 +2506,8 @@ static void Paint(HWND h, HDC hdc) {
 
     if (g_view == 1) {
         PaintSettings(g, pad, 78.f, w, vh);
+    } else if (g_view == 3) {
+        PaintNetwork(g, pad, 78.f, w, vh);
     } else if (g_view == 2) {
         PaintDetail(g, pad, w, vh);
     } else {
@@ -2548,7 +2741,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         g_hwnd = h;
         g_updHwnd = h;
-        if (g_viewTest >= 0 && g_viewTest <= 2) g_view = g_viewTest;
+        if (g_viewTest >= 0 && g_viewTest <= 3) g_view = g_viewTest;
         ApplyDpi(h);
         {
             RECT cr; GetClientRect(h, &cr);
@@ -2718,7 +2911,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         float y = (float)(short)HIWORD(lp) / g_scale;
         int id = HitTest(x, y);
         if (!id) {
-            if (g_view == 1) {
+            if (g_view == 1 || g_view == 3) {
                 g_editFocus = false;
                 g_proxyFocus = false;
                 InvalidateRect(h, nullptr, FALSE);
@@ -2732,7 +2925,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         if (wp == VK_F5) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
-        else if (wp == VK_RETURN && g_view == 1 && g_proxyFocus) {
+        else if (wp == VK_RETURN && (g_view == 1 || g_view == 3) && g_proxyFocus) {
             DoAction(65);
             InvalidateRect(h, nullptr, FALSE);
         } else if (wp == VK_ESCAPE && g_proxyFocus) {
@@ -2751,6 +2944,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == VK_ESCAPE && g_editFocus) {
             g_editFocus = false;
             InvalidateRect(h, nullptr, FALSE);
+        } else if (wp == VK_ESCAPE && g_view == 3) {
+            DoAction(68);                      // 网络设置：Esc 返回设置
+            InvalidateRect(h, nullptr, FALSE);
         } else if (wp == VK_ESCAPE && g_view == 2) {
             DoAction(3);                       // 详情页：Esc 返回统计
             InvalidateRect(h, nullptr, FALSE);
@@ -2758,7 +2954,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CHAR:
-        if (g_view == 1 && g_proxyFocus) {
+        if ((g_view == 1 || g_view == 3) && g_proxyFocus) {
             if (wp == 8) {
                 if (!g_proxyEdit.empty()) g_proxyEdit.pop_back();
             } else if (wp >= 32 && wp < 127 && g_proxyEdit.size() < 64) {
@@ -2796,11 +2992,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEWHEEL: {
+        int d = GET_WHEEL_DELTA_WPARAM(wp);
+        float step = -(float)d / (float)WHEEL_DELTA * 90.f;
         if (g_view == 1 && g_setMaxScroll > 0.f) {
-            int d = GET_WHEEL_DELTA_WPARAM(wp);
-            g_setScroll -= (float)d / (float)WHEEL_DELTA * 90.f;
+            g_setScroll += step;
             if (g_setScroll < 0.f) g_setScroll = 0.f;
             if (g_setScroll > g_setMaxScroll) g_setScroll = g_setMaxScroll;
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (g_view == 3 && g_netMaxScroll > 0.f) {
+            g_netScroll += step;
+            if (g_netScroll < 0.f) g_netScroll = 0.f;
+            if (g_netScroll > g_netMaxScroll) g_netScroll = g_netMaxScroll;
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;

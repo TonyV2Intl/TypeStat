@@ -388,7 +388,56 @@ struct TsChannel {
 
 // 清单通道：优先国内可用的 GitHub 代理，jsDelivr 放后面（国内经常被 RST）。
 // 每个通道都只读几百字节，超时压短一点，整体不要拖太久。
-inline void TsBuildChannels(std::vector<TsChannel>& out) {
+// ---------- 镜像源 ----------
+// id 会写进配置文件（[general] mirror），改名等于破坏兼容，只增不改。
+// 数组顺序 = 「自动」的尝试顺序。gh-proxy 排第一：2026 年实测只有它稳定可用，
+// 放在后面会让每次检查都白等前几个超时（用户实测 ghfast 必然超时）。
+struct TsMirrorDef {
+    const wchar_t* id;
+    const wchar_t* name;       // 设置页显示名
+    const wchar_t* host;       // 设置页副标题
+    const wchar_t* dlPrefix;   // 下载前缀；nullptr = 不能下载（如 jsDelivr）
+    bool direct;               // true = GitHub 直连，不加前缀
+};
+
+inline int TsMirrorCount() { return 7; }
+
+inline const TsMirrorDef& TsMirrorAt(int i) {
+    static const TsMirrorDef k[] = {
+        {L"ghproxy",     L"gh-proxy",    L"gh-proxy.com",             L"https://gh-proxy.com/",      false},
+        {L"ghfast",      L"ghfast",      L"ghfast.top",               L"https://ghfast.top/",        false},
+        {L"ghproxy.net", L"ghproxy.net", L"ghproxy.net",              L"https://ghproxy.net/",       false},
+        {L"gh.llkk",     L"gh.llkk",     L"gh.llkk.cc",               L"https://gh.llkk.cc/",        false},
+        {L"gitmirror",   L"gitmirror",   L"raw.gitmirror.com",        L"https://hub.gitmirror.com/", false},
+        {L"jsdelivr",    L"jsDelivr",    L"cdn.jsdelivr.net",         nullptr,                       false},
+        {L"github",      L"GitHub 直连", L"raw.githubusercontent.com", nullptr,                      true},
+    };
+    if (i < 0 || i >= TsMirrorCount()) i = 0;
+    return k[i];
+}
+
+// 配置里的值是否合法（空 = 未设置，按默认源处理）
+inline bool TsMirrorValid(const wchar_t* id) {
+    if (!id || !*id) return true;
+    for (int i = 0; i < TsMirrorCount(); ++i)
+        if (!_wcsicmp(id, TsMirrorAt(i).id)) return true;
+    return false;
+}
+
+// 清单 URL。jsDelivr 对 @main 有长缓存，带时间戳强制回源；其余走前缀拼接。
+inline std::wstring TsMirrorManifestUrl(const TsMirrorDef& m, const std::wstring& raw,
+                                        const std::wstring& bust) {
+    if (m.direct) return raw;
+    if (!_wcsicmp(m.id, L"gitmirror"))
+        return L"https://raw.gitmirror.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json";
+    if (!_wcsicmp(m.id, L"jsdelivr"))
+        return L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json" + bust;
+    return std::wstring(m.dlPrefix) + raw;
+}
+
+// 清单通道：优先国内可用的 GitHub 代理，jsDelivr 放后面（国内经常被 RST）。
+// prefer 指定的源排第一，其余按默认顺序跟上——某个镜像临时挂掉时不至于无法更新。
+inline void TsBuildChannels(std::vector<TsChannel>& out, const wchar_t* prefer = nullptr) {
     out.clear();
     std::wstring ov = TsManifestOverride();
     if (!ov.empty()) {
@@ -396,19 +445,22 @@ inline void TsBuildChannels(std::vector<TsChannel>& out) {
         return;
     }
     std::wstring raw = L"https://raw.githubusercontent.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json";
-    out.push_back({L"ghfast",      L"https://ghfast.top/" + raw, 4000, 6000});
-    out.push_back({L"gh-proxy",    L"https://gh-proxy.com/" + raw, 4000, 6000});
-    out.push_back({L"ghproxy.net", L"https://ghproxy.net/" + raw, 4000, 6000});
-    out.push_back({L"gh.llkk",     L"https://gh.llkk.cc/" + raw, 4000, 6000});
-    out.push_back({L"gitmirror",   L"https://raw.gitmirror.com/" TS_GH_OWNER L"/" TS_GH_REPO L"/main/latest.json", 4000, 6000});
-    // jsDelivr 对 @main 有长缓存（实测能停在几天前的版本）。带一个时间戳参数
-    // 让它按新 URL 回源，否则会出现“其他通道全挂时只拿到旧清单”的情况。
     wchar_t bust[40];
     swprintf_s(bust, L"?t=%llu", (unsigned long long)GetTickCount64());
-    std::wstring q = bust;
-    out.push_back({L"jsDelivr",    L"https://cdn.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json" + q, 5000, 6000});
-    out.push_back({L"fastly",      L"https://fastly.jsdelivr.net/gh/" TS_GH_OWNER L"/" TS_GH_REPO L"@main/latest.json" + q, 5000, 6000});
-    out.push_back({L"GitHub",      raw, 5000, 6000});
+
+    int first = -1;
+    if (prefer && *prefer)
+        for (int i = 0; i < TsMirrorCount(); ++i)
+            if (!_wcsicmp(prefer, TsMirrorAt(i).id)) { first = i; break; }
+
+    for (int step = 0; step <= TsMirrorCount(); ++step) {
+        int i = (step == 0) ? first : (step - 1);
+        if (i < 0) continue;
+        if (step > 0 && i == first) continue;      // 首选已经发过
+        if (i >= TsMirrorCount()) continue;
+        const TsMirrorDef& m = TsMirrorAt(i);
+        out.push_back({m.name, TsMirrorManifestUrl(m, raw, bust), 4000, 6000});
+    }
 }
 
 inline bool TsParseManifest(const std::string& body, TsUpdateInfo& info, std::wstring& err) {
@@ -463,9 +515,9 @@ inline bool TsParseManifest(const std::string& body, TsUpdateInfo& info, std::ws
 inline bool TsFetchLatest(const std::wstring& proxy, const wchar_t* ua,
                           TsUpdateInfo& info, std::wstring& err, bool& netFail,
                           std::wstring& channelUsed, std::wstring& stage,
-                          const wchar_t* curVer = L"") {
+                          const wchar_t* curVer = L"", const wchar_t* prefer = nullptr) {
     std::vector<TsChannel> ch;
-    TsBuildChannels(ch);
+    TsBuildChannels(ch, prefer);
 
     std::wstring lastErr;
     bool anyHttp = false;
@@ -565,39 +617,42 @@ inline bool TsValidatePackageFile(const TsUpdateInfo& info, const std::wstring& 
 // 失败，继续换下一个镜像——被劫持返回一页 HTML 的情况也能自动绕过。
 inline bool TsDownloadPackage(const TsUpdateInfo& info, const std::wstring& proxy,
                               const wchar_t* ua, const std::wstring& dir,
-                              const TsDlCb& cb, TsDownloadOut& out) {
+                              const wchar_t* prefer, const TsDlCb& cb, TsDownloadOut& out) {
     CreateDirectoryW(dir.c_str(), nullptr);
     std::wstring base = dir + L"\\TypeStat-" + TsSafeVersion(info.version) + L"-win64.zip";
     std::wstring part = base + L".part";
     DeleteFileW(part.c_str());
     DeleteFileW(base.c_str());
 
-    // 直连失败后的镜像前缀（2026 年仍可用的几个）
-    static const wchar_t* kMirrors[] = {
-        L"https://ghfast.top/",
-        L"https://gh-proxy.com/",
-        L"https://ghproxy.net/",
-        L"https://gh.llkk.cc/",
-        L"https://hub.gitmirror.com/",
-    };
-    const int kMirrorCount = (int)(sizeof(kMirrors) / sizeof(kMirrors[0]));
+    // 尝试顺序：优选源 → 其余镜像 → GitHub 直连兜底。
+    // 用户实测直连基本不通，所以不再让直连排在第一位白等 5 秒。
+    std::vector<std::wstring> urls;
+    {
+        int first = -1;
+        if (prefer && *prefer)
+            for (int i = 0; i < TsMirrorCount(); ++i)
+                if (!_wcsicmp(prefer, TsMirrorAt(i).id)) { first = i; break; }
+        auto add = [&](int i) {
+            const TsMirrorDef& m = TsMirrorAt(i);
+            if (m.direct) { urls.push_back(info.url); return; }
+            if (!m.dlPrefix) return;              // jsDelivr 不代理 release 资产
+            urls.push_back(std::wstring(m.dlPrefix) + info.url);
+        };
+        if (first >= 0) add(first);
+        for (int i = 0; i < TsMirrorCount(); ++i)
+            if (i != first) add(i);
+    }
 
     bool anyHttp = false;
     std::wstring lastErr = L"下载失败";
     std::wstring validationErr;   // 校验类错误更能说明问题，优先展示
     bool ok = false;
 
-    for (int attempt = 0; attempt <= kMirrorCount && !ok; ++attempt) {
-        std::wstring url;
-        DWORD conn = 5000, recv = 8000;
-        if (attempt == 0) {
-            url = info.url;
-        } else {
-            url = std::wstring(kMirrors[attempt - 1]) + info.url;   // attempt-1 从 0 开始
-            conn = 10000;
-            recv = 20000;
-        }
-        if (cb.attempt) cb.attempt(cb.ctx, attempt);
+    for (size_t attempt = 0; attempt < urls.size() && !ok; ++attempt) {
+        std::wstring url = urls[attempt];
+        const bool direct = (url == info.url);
+        DWORD conn = direct ? 8000 : 10000, recv = direct ? 12000 : 20000;
+        if (cb.attempt) cb.attempt(cb.ctx, (int)attempt);
 
         unsigned long long got = 0;
         TsHttpResult r;
@@ -606,7 +661,7 @@ inline bool TsDownloadPackage(const TsUpdateInfo& info, const std::wstring& prox
         if (!dl) {
             lastErr = r.err.empty() ? L"下载失败" : r.err;
             TsUpdateLog("%s download failed: %s",
-                        attempt ? "mirror" : "direct", TsNarrow(lastErr).c_str());
+                        direct ? "direct" : "mirror", TsNarrow(lastErr).c_str());
             DeleteFileW(part.c_str());
             continue;
         }
@@ -616,13 +671,13 @@ inline bool TsDownloadPackage(const TsUpdateInfo& info, const std::wstring& prox
             lastErr = verr;
             validationErr = verr;
             TsUpdateLog("%s package rejected: %s",
-                        attempt ? "mirror" : "direct", TsNarrow(verr).c_str());
+                        direct ? "direct" : "mirror", TsNarrow(verr).c_str());
             DeleteFileW(part.c_str());
             continue;
         }
 
         ok = true;
-        out.mirror = attempt;
+        out.mirror = (int)attempt;
     }
 
     if (!ok) {

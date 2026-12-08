@@ -2,7 +2,7 @@
 
 > 一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
 >
-> 当前版本 **v0.5.6（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
+> 当前版本 **v0.5.7（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
 
 采集走 TSF（Text Services Framework），在输入法把文字送进编辑框的那一刻记一个字符数。
 事件按 40 字节定长追加到本地文件，由单独的聚合进程入库（SQLite），界面只读本机 HTTP 接口。
@@ -134,7 +134,7 @@ GitHub Releases 手动下载；任何失败都可以重试。
 
 ## 安装
 
-从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.6-win64.zip`，解压后执行：
+从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.7-win64.zip`，解压后执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
