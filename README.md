@@ -20,7 +20,7 @@
 | 白名单 | 默认 Chrome / Edge / 记事本 / Word，托盘菜单可添加当前应用 |
 | 设置页 | 白名单管理、新应用处理模式、数据保留期、开机自启、暂停 / 恢复、网络代理、软件更新，全部走本机 HTTP 接口（带 token） |
 | 密码框排除 | Chrome / Edge 可识别键盘禁用状态并跳过；Word 密码框收不到事件 |
-| 自动更新 | 设置页检查 jsDelivr 上的 `latest.json`；GitHub 直连 5 秒无响应自动换镜像；SHA-256 校验后由独立 updater 原子替换并重启 |
+| 自动更新 | 设置页「网络设置」可选镜像源（默认 gh-proxy）；清单多通道取最高版本，安装包校验 SHA-256 后由独立 updater 原子替换并重启 |
 | 部署 | 静默安装、自检、卸载脚本，支持开机自启（普通权限或计划任务） |
 
 界面为原生 Win32 + GDI+ 绘制，已适配 Per-Monitor V2 高 DPI。
@@ -105,17 +105,19 @@ SAC 没有针对单个应用的放行例外，所以「关掉」是唯一可行�
 
 更新分三段，任何一段失败都不会破坏已安装版本：
 
-1. **检查**：读仓库根目录的 `latest.json`（`version` / `download_url` / `changelog` / `sha256` / `size`）。
-   顺序是 jsDelivr → `raw.githubusercontent.com` → `ghproxy.com` 前缀，不访问 `api.github.com`。
-2. **下载**：先直连 `download_url`。5 秒连不上、8 秒没有数据或中途断流，就依次换
-   `ghproxy.com` / `gh-proxy.com` / `ghfast.top` 前缀重试。每次下载完立即比 `size` 与 SHA-256，
-   不一致就删掉重来（校验失败也会继续换下一个镜像）。
+1. **检查**：读仓库根目录的 `latest.json`（`version` / `download_url` / `changelog` / `sha256` / `size`），
+   不访问 `api.github.com`。默认顺序是 `gh-proxy → ghfast → ghproxy.net → gh.llkk → gitmirror →
+   jsDelivr → GitHub 直连`，所有成功的通道里取版本最高的一条（某个镜像缓存旧清单不会误报"已是最新"）。
+2. **下载**：从所选镜像源开始（默认 `gh-proxy`），连不上、8 秒没有数据或中途断流就换下一个，
+   GitHub 直连作为最后的兜底。每次下载完立即比 `size` 与 SHA-256，不一致就删掉重来。
 3. **替换**：UI 启动 `TypeStatUpdater.exe` 后立即退出；updater 等 Loader / Server / UI 全部退出，
    把旧文件改名为 `*.old.<pid>`、新文件改名到位，失败逐项回滚。`TypeStatCore.dll` 即使被宿主
    加载也能这样替换（Windows 允许重命名已映射的映像，不允许删除），随后拉起新版 Loader 和 UI。
 
-**代理**：设置页「网络代理」填 `127.0.0.1:7890` 这类 HTTP 代理即可，留空直连（沿用系统代理）。
-代理只用于更新请求，统计服务仍然只走回环。
+**网络设置**：入口在设置页「软件更新」卡片里（`网络设置` 按钮）。里面可以选更新镜像源
+（`gh-proxy` / `ghfast` / `ghproxy.net` / `gh.llkk` / `gitmirror` / `jsDelivr` / `GitHub 直连`），
+选中项只是"优先"，连不上会自动回退其余通道；也可以填 `127.0.0.1:7890` 这类 HTTP 代理，
+留空则沿用系统代理。代理与镜像只用于更新请求，统计服务仍然只走回环。
 
 **兜底**：连不上更新服务器时，设置页会给出错误和「打开发布页」按钮，并弹窗询问是否打开
 GitHub Releases 手动下载；任何失败都可以重试。
