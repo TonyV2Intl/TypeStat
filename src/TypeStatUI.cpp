@@ -2463,7 +2463,9 @@ static void Paint(HWND h, HDC hdc) {
         RectF bk(pad, 14.f, 108.f, 30.f);
         DrawBtn(g, bk, L"‹ 返回", false);
         HitAdd(bk, 68);
-        Txt(g, L"网络设置", RectF(pad + 122.f, 12.f, w - 460.f, 34.f), g_fTitle, g_theme->textPri);
+        float tw = w - 460.f;
+        if (tw < 120.f) tw = 120.f;          // 窄窗口下别算出负宽度
+        Txt(g, L"网络设置", RectF(pad + 122.f, 12.f, tw, 34.f), g_fTitle, g_theme->textPri);
         Txt(g, L"更新下载使用的代理与镜像源", RectF(pad, 46.f, w - 320.f, 20.f),
             g_fSub, g_theme->textMuted);
         RectF pg(pad + w - 100.f, 14.f, 100.f, 30.f);

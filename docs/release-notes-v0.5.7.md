@@ -59,16 +59,16 @@
 设置页点「检查更新 → 立即更新」，或手动下载覆盖安装，数据目录不动。
 
 - 安装包：`TypeStat-0.5.7-win64.zip`
-- 大小：`1717066` 字节
+- 大小：`1717282` 字节
 - SHA-256：
 
 ```
-4519bbe730cf62ced2f217d84a45af9ea8abfbf19cf419578c6ed439a4bf6d80
+105590d770ef13ed6d7cfbfa31a30060a1ed58cd99b90ad2c18054bc0cd7e712
 ```
 
 ## 七、组件哈希
 
 | 文件 | SHA-256 |
 |---|---|
-| `TypeStatUI.exe` | `53a2d26d5563cde58592b970f69508108c272b05cdf79d920220f2bf0ee5b3fd` |
+| `TypeStatUI.exe` | `107ef193c0503743cb78c138f58146fd5c5bb999bdf96e71622b2c1fe9ba19eb` |
 | `TypeStatServer.exe` | `c1101bda8550106636c0c0bb8071ab2f787f49d552144388f6e55c3962d47014` |
