@@ -1,8 +1,8 @@
 {
-  "version": "0.5.4",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.4/TypeStat-0.5.4-win64.zip",
-  "changelog": "修复设置页在高缩放/小屏下缺卡片：设置页改为两档密度（不足时整体压到 327 逻辑像素高），应用列表成为弹性元素，两列阈值下调到 620；125%/150%/200%/300% 均能一屏放下（300%+1080p 受桌面尺寸限制仍需滚动）。",
-  "sha256": "88bfcc35ba8075f19835f64a088342b4db6058ba72aa927529deb9f05d319772",
-  "size": 1708367,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.4"
+  "version": "0.5.5",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.5/TypeStat-0.5.5-win64.zip",
+  "changelog": "修复设置页高缩放下显示不全：滚动裁剪矩形按逻辑像素设置，未乘 DPI，200% 时只画左上四分之一；现改为物理像素换算。统计页不受影响（它没有裁剪区）。",
+  "sha256": "828d1418a2ea4c9b60819cd5092a92982ab4ff8a80cbc4d6ad83f8f2116988a6",
+  "size": 1708408,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.5"
 }

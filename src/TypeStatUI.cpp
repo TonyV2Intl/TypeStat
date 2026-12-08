@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.4"
-#define TS_UI_VER_W  L"0.5.4"
+#define TS_UI_VER    "0.5.5"
+#define TS_UI_VER_W  L"0.5.5"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 主题 ----------
@@ -1448,13 +1448,26 @@ static void PaintSettings(Graphics& g, float pad, float top, float w, float vh) 
     if (g_setScroll > g_setMaxScroll) g_setScroll = g_setMaxScroll;
     if (g_setScroll < 0.f) g_setScroll = 0.f;
 
-    TsUpdateLog("settings layout: w=%.1f vh=%.1f twoCol=%d compact=%d leftW=%.1f avail=%.1f contentH=%.1f scroll=%.1f",
-                (double)w, (double)vh, twoCol ? 1 : 0, compact ? 1 : 0, (double)leftW,
-                (double)avail, (double)contentH, (double)g_setMaxScroll);
+    // 只在尺寸/密度变化时记一行：每帧都写会把日志刷满
+    {
+        static float lw = -1.f, lvh = -1.f, lav = -1.f, lch = -1.f;
+        static int ltwo = -1, lcomp = -1;
+        if (w != lw || vh != lvh || (int)twoCol != ltwo || (int)compact != lcomp ||
+            avail != lav || contentH != lch) {
+            lw = w; lvh = vh; ltwo = twoCol ? 1 : 0; lcomp = compact ? 1 : 0;
+            lav = avail; lch = contentH;
+            TsUpdateLog("settings layout: w=%.1f vh=%.1f twoCol=%d compact=%d leftW=%.1f avail=%.1f contentH=%.1f scroll=%.1f",
+                        (double)w, (double)vh, twoCol ? 1 : 0, compact ? 1 : 0, (double)leftW,
+                        (double)avail, (double)contentH, (double)g_setMaxScroll);
+        }
+    }
 
-    // 可视区被挤得很矮时也给裁剪高度一个下限，免得 GDI+ 收到负高度整页画不出来
+    // 可视区被挤得很矮时也给裁剪高度一个下限，免得 GDI+ 收到负高度整页画不出来。
+    // 注意：这里的坐标全是「逻辑像素」，而 Graphics 画在 W×H 的物理位图上，
+    // SetClip 不认 g_scale。必须用 P() 换成物理矩形，否则 200% 下裁剪区只有
+    // 左上四分之一，页面看起来就像"内容显示不全"——这正是前几版没修掉的原因。
     float clipH = avail > 8.f ? avail + 4.f : 8.f;
-    g.SetClip(RectF(0.f, top - 2.f, w + pad * 2.f, clipH));
+    g.SetClip(P(RectF(0.f, top - 2.f, w + pad * 2.f, clipH)));
     float yL = top - g_setScroll;
     float yR = twoCol ? (top - g_setScroll) : (yL + leftH + gap);
 
