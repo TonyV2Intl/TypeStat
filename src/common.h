@@ -44,6 +44,7 @@ enum TsFlag : uint16_t {
     TF_EMPTY      = 0x0002,  // ranges == 0
     TF_STOPPED    = 0x0004,
     TF_MTA        = 0x0008,
+    TF_MSG_CH     = 0x0020,  // 经窗口消息（WM_CHAR/WM_IME_CHAR）统计，非 TSF
 };
 
 #define TS_DIR_NAME     L"TypeStat"

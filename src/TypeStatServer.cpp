@@ -31,7 +31,7 @@
 #include "common.h"
 #include "sqlite3.h"
 
-#define TS_SERVER_VER "0.5.8"
+#define TS_SERVER_VER "0.5.9"
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------

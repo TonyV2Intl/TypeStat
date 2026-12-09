@@ -20,7 +20,7 @@
 #include "update_common.h"
 #include "third_party/miniz/miniz.h"
 
-#define TS_UPD_VER "0.5.8"
+#define TS_UPD_VER "0.5.9"
 
 static const wchar_t* kPayload[] = {
     L"TypeStatLoader.exe",

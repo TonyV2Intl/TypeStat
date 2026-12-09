@@ -69,6 +69,10 @@ struct ThreadState {
     CtxState       ctxs[8];
     bool           stopDone = false;
     bool           focusLost = false;   // 组合期间焦点离开，等待 IME 就地落字
+    bool           tsfCounted = false;  // TSF 是否真的读到过字符
+    DWORD          lastTsfChar = 0;     // 最后一次 TSF 报出字符的时刻（看门狗用）
+    WPARAM         lastImeCh   = 0;     // 最近一条 WM_IME_CHAR（用于吞掉随后的同值 WM_CHAR）
+    DWORD          lastImeTick = 0;
 };
 
 static ThreadState g_slots[8];
@@ -397,6 +401,16 @@ public:
         DiagOnce(&g_diagEdit, "edit#1 app=%s ranges=%lu chars=%lu comp=%d kbd=%d",
                  g_app, ranges, chars, comp, kbd ? 1 : 0);
 
+        // 让消息通道让位。只有「真的读到字符」才算，空事件不算：
+        // Chrome 每按一键都会来一条 ranges=0 的空事件，若用它判让位，
+        // 消息通道会被永久压住，传统应用就一条也统计不到。
+        //
+        // 只升不降：不能用「最近 N 毫秒」的时间窗判断。WM_CHAR 在字符插入
+        // 之前就被钩子看到，而 OnEndEdit 在插入之后才触发，时间窗永远慢一拍，
+        // Word 这类应用会把每个字符都计两次。只要 TSF 证明过自己能读字符，
+        // 就整条会话都交给它。
+        if (chars > 0) { _ts->tsfCounted = true; _ts->lastTsfChar = GetTickCount(); }
+
         // 空事件：不改状态、不计数（Chrome 每次按键都会来一条）
         if (ranges == 0) {
             Emit(TK_NOOP, (uint16_t)(TF_EMPTY | (kbd ? TF_KBD_DIS : 0)), 0);
@@ -689,6 +703,88 @@ static ThreadState* GetSlot() {
     return ts;
 }
 
+// ---------- 消息通道：不依赖 TSF 的字符统计 ----------
+// 0.5.8 的真机日志暴露了 TSF 的硬限制：notepad.exe 里 GetFocus 连续 41 次为空，
+// OnSetFocus / OnPushContext 一次都没来。原因是经典 Win32 编辑控件走 CUAS
+// （Cicero Unaware Application Support）桥接，纯键盘输入时根本不会建立
+// document manager——对这类窗口，TSF 这条通道等于不存在。
+//
+// 但字符上屏一定会留下消息痕迹：
+//   * 英文/数字直通：TranslateMessage(WM_KEYDOWN) → WM_CHAR
+//   * 输入法上屏：WM_IME_CHAR（DefWindowProc 通常会再转一条 WM_CHAR）
+// 已注入的 WH_GETMESSAGE 钩子本来就能看到队列里的每一条消息，直接在这里
+// 按「一条消息 = 一个字符」计数即可，不需要再装第二个钩子。
+//
+// 与 TSF 互斥：TSF 一旦报过带字符的编辑事件，本条消息通道整会话让位。
+// 判据只升不降——WM_CHAR 早于字符插入，OnEndEdit 晚于字符插入，用时间窗
+// 判断必然错拍，Word 这类 TSF 应用会把每个字符计两次。
+static volatile LONG g_diagMsgCh = 0, g_diagMsgPwd = 0, g_diagKey = 0;
+
+static bool TsfActive(ThreadState* ts) {
+    // state!=2 表示 TSF 没起来（MTA / COM 失败），消息通道是唯一通道
+    if (ts->state != 2 || !ts->tsfCounted) return false;
+    // 看门狗：TSF 报过字符却沉默超过 30 秒，说明它可能只桥接了一部分输入
+    // （CUAS 只在上屏时建 context 的情况），把消息通道放回来兜底。
+    // 代价是「停手 30 秒后的第一个字符」可能被两条通道各计一次，误差 1。
+    return (GetTickCount() - ts->lastTsfChar) < 30000;
+}
+
+// 密码框：ES_PASSWORD 只对 Edit / RichEdit 家族有意义，其他类不去猜样式位
+static bool IsPasswordEdit(HWND h) {
+    wchar_t cls[32] = {0};
+    if (!h || !GetClassNameW(h, cls, 32)) return false;
+    if (_wcsicmp(cls, L"Edit") != 0 && _wcsnicmp(cls, L"RichEdit", 8) != 0) return false;
+    return (GetWindowLongPtrW(h, GWL_STYLE) & ES_PASSWORD) != 0;
+}
+
+static void OnHostMessage(ThreadState* ts, const MSG* m) {
+    if (!m || !m->hwnd) return;                    // 线程消息没有窗口，不可能是文本输入
+    bool isChar = (m->message == WM_CHAR || m->message == WM_IME_CHAR);
+    bool isKey  = (m->message == WM_KEYDOWN);
+    if (!isChar && !isKey) return;
+    if (ts->stopDone || TsfActive(ts)) return;
+
+    if (isKey) {
+        // 只记第一条按键：用来区分「钩子根本没挂到有消息的线程」和
+        // 「挂对了、按键也在，但应用自己消化了 WM_CHAR」——后者不会产生字符消息。
+        if (m->wParam >= 0x20) DiagOnce(&g_diagKey, "msg key#1 app=%s vk=0x%02X",
+                                        g_app, (unsigned)m->wParam);
+        return;
+    }
+
+    WPARAM ch  = m->wParam;
+    DWORD  now = GetTickCount();
+
+    if (m->message == WM_IME_CHAR) {
+        ts->lastImeCh   = ch;
+        ts->lastImeTick = now;
+        if (ch < 0x20 || ch == 0x7F || ch > 0xFFFF) return;
+        if (IsPasswordEdit(m->hwnd)) {
+            DiagOnce(&g_diagMsgPwd, "msg pwd-skip app=%s via=wm_ime_char", g_app);
+            return;
+        }
+        DiagOnce(&g_diagMsgCh, "msg#1 app=%s via=wm_ime_char ch=0x%04X", g_app, (unsigned)ch);
+        Emit(TK_PASSTHRU, TF_MSG_CH, 1);
+        return;
+    }
+
+    // WM_CHAR：紧跟在 WM_IME_CHAR 后面的同值消息是 DefWindowProc 的转换，跳过
+    if (ts->lastImeCh && ch == ts->lastImeCh && now - ts->lastImeTick <= 120) {
+        ts->lastImeCh = 0;
+        return;
+    }
+    ts->lastImeCh = 0;
+
+    if (ch == 0x08 || ch == 0x1B || ch == 0x7F) return;        // 退格 / ESC / DEL 不上屏
+    if (ch < 0x20 && ch != 0x09 && ch != 0x0D) return;         // 其余控制字符
+    if (IsPasswordEdit(m->hwnd)) {
+        DiagOnce(&g_diagMsgPwd, "msg pwd-skip app=%s via=wm_char", g_app);
+        return;
+    }
+    DiagOnce(&g_diagMsgCh, "msg#1 app=%s via=wm_char ch=0x%04X", g_app, (unsigned)ch);
+    Emit(TK_PASSTHRU, TF_MSG_CH, 1);
+}
+
 // ---------- 导出：钩子入口 ----------
 // 不在钩子里直接建 TSF 会话：Chrome/Word 的 UI 线程可能正处在自己的锁或
 // 窗口创建过程中，在钩子里做 CoCreateInstance/Activate 会卡住它（26H2 上
@@ -721,6 +817,11 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TypeStatHookProc(int code, WPA
                 if (ts->timerId) { KillTimer(nullptr, ts->timerId); ts->timerId = 0; }
                 InitOnUIThread(ts);
             }
+        } else if (ts && (ts->state == 2 || ts->state == 3) && (wp & PM_REMOVE) && lp) {
+            // state=2：TSF 就绪，但可能根本没挂上 context（传统 Win32 控件），
+            //          由消息通道兜底；TSF 有字符事件时它自动让位。
+            // state=3：TSF 初始化失败（MTA 线程等），消息通道是唯一通道。
+            OnHostMessage(ts, (const MSG*)lp);
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
