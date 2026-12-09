@@ -1,8 +1,8 @@
 {
-  "version": "0.5.9",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.9/TypeStat-0.5.9-win64.zip",
-  "changelog": "修「TSF 对传统 Win32 窗口根本不存在」导致的零统计：0.5.8 日志显示 notepad.exe 连续 41 次拿不到 document manager，原因不是挂载时机，而是经典编辑控件走 CUAS，纯键盘输入时不建 TSF 上下文。本版新增消息通道——在已注入的 WH_GETMESSAGE 钩子里直接读 WM_CHAR / WM_IME_CHAR，不依赖 TSF；TSF 一旦报过字符就让位，并用 30 秒静默看门狗兜住只桥接输入法的半瘫场景。core.log 新增 msg#1 / msg key#1 / msg pwd-skip 三行，可直接看出走了哪条通道。",
-  "sha256": "efc3fd60c0f4936e62503b1b444a064804509d34e456f2d0626a0abae30abebb",
-  "size": 1871638,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.9"
+  "version": "0.5.10",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.10/TypeStat-0.5.10-win64.zip",
+  "changelog": "修 0.5.9 的首字符重复计数：WM_CHAR 在字符插入前到达、OnEndEdit 在插入后触发，两条通道会在同一毫秒各记一次。改为 200ms 待确认队列——先攒字符，到点对比 TSF 时间戳，TSF 报过就整批丢弃，没报才落盘。真机验证（Win11 22631 + 商店版记事本）：TSF 正常 48/48、强制跳过 TSF 48/48。顺带把连续输入合并写入，48 个字符只写 3 条事件。",
+  "sha256": "09315c75dbdbccb839aa84d223312ebdd6def7fdb41b9a171da133669f5ea085",
+  "size": 1871919,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.10"
 }

@@ -71,6 +71,9 @@ struct ThreadState {
     bool           focusLost = false;   // 组合期间焦点离开，等待 IME 就地落字
     bool           tsfCounted = false;  // TSF 是否真的读到过字符
     DWORD          lastTsfChar = 0;     // 最后一次 TSF 报出字符的时刻（看门狗用）
+    uint32_t       pendingChars = 0;    // 消息通道待确认的字符数（200ms 后与 TSF 对账）
+    DWORD          pendingTsfBase = 0;  // 入队时的 lastTsfChar，用于判断这期间 TSF 是否报过字符
+    UINT_PTR       flushTimer = 0;
     WPARAM         lastImeCh   = 0;     // 最近一条 WM_IME_CHAR（用于吞掉随后的同值 WM_CHAR）
     DWORD          lastImeTick = 0;
 };
@@ -366,6 +369,8 @@ public:
                     }
                     cs.cookie = TF_INVALID_COOKIE;
                 }
+                _ts->pendingChars = 0;
+                if (_ts->flushTimer) { KillTimer(nullptr, _ts->flushTimer); _ts->flushTimer = 0; }
                 Emit(TK_STOP, TF_STOPPED, 0);
                 Dbg("stop: sink unadvised");
             }
@@ -625,6 +630,17 @@ static void InitOnUIThread(ThreadState* ts) {
     ts->state = 1;
     Dbg("init on tid=%lu", (unsigned long)GetCurrentThreadId());
 
+    // 测试开关：TYPESTAT_NO_TSF=1 时整条 TSF 链路都不建，只验证消息通道。
+    // 用来复现「经典 Win32 控件/CUAS 不建 document manager」现场——真机日志里
+    // attach fail reason=no-context 就是那种情况。普通用户不会设置这个变量。
+    wchar_t noTsf[8] = {0};
+    if (GetEnvironmentVariableW(L"TYPESTAT_NO_TSF", noTsf, 8) > 0) {
+        ts->state = 3;
+        Emit(TK_INIT, 0, 0);
+        DiagInit("skip-tsf", 0);
+        return;
+    }
+
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (hrCo == RPC_E_CHANGED_MODE) {
         ts->state = 3;
@@ -721,12 +737,39 @@ static ThreadState* GetSlot() {
 static volatile LONG g_diagMsgCh = 0, g_diagMsgPwd = 0, g_diagKey = 0;
 
 static bool TsfActive(ThreadState* ts) {
-    // state!=2 表示 TSF 没起来（MTA / COM 失败），消息通道是唯一通道
     if (ts->state != 2 || !ts->tsfCounted) return false;
     // 看门狗：TSF 报过字符却沉默超过 30 秒，说明它可能只桥接了一部分输入
     // （CUAS 只在上屏时建 context 的情况），把消息通道放回来兜底。
-    // 代价是「停手 30 秒后的第一个字符」可能被两条通道各计一次，误差 1。
     return (GetTickCount() - ts->lastTsfChar) < 30000;
+}
+
+// 消息通道的字符不立刻落盘：先攒 200ms，到点看这期间 TSF 有没有报过字符。
+//   * 报过  → 这批字符 TSF 已经计了，整批丢弃（两条通道不会重叠计数）
+//   * 没报  → 说明 TSF 在这个应用里读不到字符，由消息通道补上
+// 为什么必须延迟：WM_CHAR 在字符真正插入之前就被钩子看到，OnEndEdit 在插入
+// 之后才触发，两者相差不到 10ms。立刻计数的话，凡是 TSF 能工作的应用，
+// 每个字符都会被计两次；「打开应用后 2 秒内先信 TSF」这类时间窗也治不干净——
+// 用户什么时候开始打字是不可预测的。
+static void CALLBACK FlushTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
+    if (!ts) return;
+    ts->flushTimer = 0;
+    uint32_t n = ts->pendingChars;
+    ts->pendingChars = 0;
+    if (!n || ts->stopDone) return;
+    if (ts->lastTsfChar != ts->pendingTsfBase) return;   // 这批已被 TSF 计过
+    Emit(TK_PASSTHRU, TF_MSG_CH, n);
+}
+
+static void QueueChar(ThreadState* ts) {
+    if (!ts->pendingChars) {
+        ts->pendingTsfBase = ts->lastTsfChar;
+        ts->pendingChars = 1;
+        ts->flushTimer = SetTimer(nullptr, 0, 200, FlushTimer);
+        return;
+    }
+    ts->pendingChars++;
 }
 
 // 密码框：ES_PASSWORD 只对 Edit / RichEdit 家族有意义，其他类不去猜样式位
@@ -764,7 +807,7 @@ static void OnHostMessage(ThreadState* ts, const MSG* m) {
             return;
         }
         DiagOnce(&g_diagMsgCh, "msg#1 app=%s via=wm_ime_char ch=0x%04X", g_app, (unsigned)ch);
-        Emit(TK_PASSTHRU, TF_MSG_CH, 1);
+        QueueChar(ts);
         return;
     }
 
@@ -782,7 +825,7 @@ static void OnHostMessage(ThreadState* ts, const MSG* m) {
         return;
     }
     DiagOnce(&g_diagMsgCh, "msg#1 app=%s via=wm_char ch=0x%04X", g_app, (unsigned)ch);
-    Emit(TK_PASSTHRU, TF_MSG_CH, 1);
+    QueueChar(ts);
 }
 
 // ---------- 导出：钩子入口 ----------
