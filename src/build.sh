@@ -13,7 +13,12 @@ CFLAGS=(-target x86_64-windows-gnu -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_
         -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_DEPRECATED -DSQLITE_DQS=0 \
         -DSQLITE_MAX_VARIABLE_NUMBER=32)
 
-echo "[1/6] sqlite3.o + miniz.o"
+echo "[0/7] app.res（应用图标）"
+if [ ! -f "$OBJ/app.res" ] || [ app.rc -nt "$OBJ/app.res" ] || [ app.ico -nt "$OBJ/app.res" ]; then
+  $ZIG rc app.rc "$OBJ/app.res"
+fi
+
+echo "[1/7] sqlite3.o + miniz.o"
 if [ ! -f "$OBJ/sqlite3.o" ] || [ sqlite3.c -nt "$OBJ/sqlite3.o" ]; then
   $ZIG cc "${CFLAGS[@]}" -c sqlite3.c -o "$OBJ/sqlite3.o"
 fi
@@ -21,24 +26,24 @@ if [ ! -f "$OBJ/miniz.o" ] || [ third_party/miniz/miniz.c -nt "$OBJ/miniz.o" ]; 
   $ZIG cc -target x86_64-windows-gnu -O2 -w -c third_party/miniz/miniz.c -o "$OBJ/miniz.o"
 fi
 
-echo "[2/6] TypeStatCore.dll"
+echo "[2/7] TypeStatCore.dll"
 $ZIG c++ "${CXXFLAGS[@]}" -shared -o "$OUT/TypeStatCore.dll" TypeStatCore.cpp \
   -lole32 -loleaut32 -luuid -luser32 -ladvapi32 -lkernel32
 
-echo "[3/6] TypeStatLoader.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatLoader.exe" TypeStatLoader.cpp \
+echo "[3/7] TypeStatLoader.exe"
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatLoader.exe" TypeStatLoader.cpp "$OBJ/app.res" \
   -lole32 -lshell32 -luser32 -ladvapi32 -lkernel32
 
-echo "[4/6] TypeStatServer.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/sqlite3.o" \
+echo "[4/7] TypeStatServer.exe"
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/sqlite3.o" "$OBJ/app.res" \
   -lws2_32 -lbcrypt -ladvapi32 -lkernel32 -luser32
 
-echo "[5/6] TypeStatUpdater.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUpdater.exe" TypeStatUpdater.cpp "$OBJ/miniz.o" \
+echo "[5/7] TypeStatUpdater.exe"
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUpdater.exe" TypeStatUpdater.cpp "$OBJ/miniz.o" "$OBJ/app.res" \
   -lshell32 -luser32 -ladvapi32 -lkernel32
 
-echo "[6/6] TypeStatUI.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp \
+echo "[6/7] TypeStatUI.exe"
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp "$OBJ/app.res" \
   -lgdiplus -lgdi32 -lwinhttp -lws2_32 -ladvapi32 -luser32 -lkernel32 -lole32
 
 ls -l "$OUT"

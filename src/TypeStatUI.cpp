@@ -35,9 +35,23 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.7"
-#define TS_UI_VER_W  L"0.5.7"
+#define TS_UI_VER    "0.5.8"
+#define TS_UI_VER_W  L"0.5.8"
 static const wchar_t* kClass = L"TypeStatUIWnd";
+
+// ---------- 应用图标 ----------
+// 资源 ID 1（src/app.rc → app.ico，9 个尺寸）。按目标尺寸取最合适的一档，
+// 而不是先取 32px 再让系统缩，否则高 DPI 下标题栏图标会糊。
+// 资源缺失（例如手工替换 exe）时退回系统默认图标，不留下空图标。
+static HICON AppIcon(int cx, int cy) {
+    static struct { int cx; HICON h; } s_cache[6] = {};
+    for (const auto& c : s_cache) if (c.h && c.cx == cx) return c.h;
+    HICON h = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1),
+                                IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (!h) h = (HICON)LoadImageW(nullptr, (LPCWSTR)IDI_APPLICATION, IMAGE_ICON, cx, cy, LR_SHARED);
+    if (h) for (auto& c : s_cache) if (!c.h) { c.cx = cx; c.h = h; break; }
+    return h;
+}
 
 // ---------- 主题 ----------
 // 绘制函数只读 g_theme，不出现字面量颜色；换深色只需把 g_theme 指向 kDark。
@@ -3088,7 +3102,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+    // 注册时用系统当前图标尺寸取图；建窗后再按窗口所在显示器的 DPI 重设一次
+    wc.hIcon = AppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    wc.hIconSm = AppIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
     wc.lpszClassName = kClass;
     if (!RegisterClassExW(&wc)) { GdiplusShutdown(gdip); return 1; }
 
@@ -3145,6 +3161,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
                              nullptr, nullptr, inst, nullptr);
     if (!h) { GdiplusShutdown(gdip); return 1; }
     ApplyTheme(h);            // 客户区配色 + DWM 深色标题栏（跟随系统当前主题）
+
+    // 注册窗口类时的图标是按系统 DPI 取的；窗口可能落在另一块缩放不同的屏上，
+    // 这里按窗口实际 DPI 再设一次（32×scale 给任务栏/Alt+Tab，16×scale 给标题栏）。
+    {
+        UINT wdpi = 96;
+        typedef UINT (WINAPI *GetDpiForWinFn)(HWND);
+        GetDpiForWinFn gd = (GetDpiForWinFn)(void*)GetProcAddress(
+            GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+        if (gd) wdpi = gd(h);
+        int big = MulDiv(32, (int)wdpi, 96), small = MulDiv(16, (int)wdpi, 96);
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)AppIcon(big, big));
+        SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)AppIcon(small, small));
+    }
 
     // 建窗之后才拿得到"窗口实际所在显示器"的 DPI，按逻辑尺寸再校正一次
     FitToLogical(h, false);

@@ -35,7 +35,8 @@ struct HookRec { DWORD pid; DWORD tid; HHOOK hook; };
 static HookRec g_hooks[MAX_HOOKS];
 static int     g_hookCount = 0;
 
-static wchar_t g_dir[MAX_PATH];
+static wchar_t g_dir[MAX_PATH];        // 安装目录：exe / config.ini / loader.log
+static wchar_t g_dataDir[MAX_PATH];    // 数据目录（%ProgramData%\TypeStat）：events.dat 必须与 DLL 一致
 static wchar_t g_dll[MAX_PATH];
 static HINSTANCE g_inst;
 static HWND    g_wnd;
@@ -299,7 +300,7 @@ static bool AlreadyHooked(DWORD pid, DWORD tid) {
     return false;
 }
 
-static void HookPid(DWORD pid) {
+static void HookPid(DWORD pid, const char* app) {
     if (!g_enabled || !g_hDll) return;
 
     // 同一进程最多 4 个线程钩子；其余窗口线程共享同一个 UI 消息队列，
@@ -312,7 +313,7 @@ static void HookPid(DWORD pid) {
     TidAcc acc;
     acc.pid = pid; acc.n = 0;
     EnumWindows(CollectTidProc, (LPARAM)&acc);
-    if (acc.n == 0) { Log("pid=%lu 暂无窗口线程，等待下次前台事件", (unsigned long)pid); return; }
+    if (acc.n == 0) { Log("pid=%lu app=%s 暂无窗口线程，等待下次前台事件", (unsigned long)pid, app ? app : "?"); return; }
 
     int installed = 0;
     for (int i = 0; i < acc.n; ++i) {
@@ -324,8 +325,8 @@ static void HookPid(DWORD pid) {
                                      (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
                                      g_hDll, tid);
         if (!hk) {
-            Log("hook tid=%lu FAILED err=%lu (32/64 mismatch or protected process)",
-                (unsigned long)tid, GetLastError());
+            Log("hook tid=%lu app=%s FAILED err=%lu (32/64 mismatch or protected process)",
+                (unsigned long)tid, app ? app : "?", GetLastError());
             continue;
         }
         g_hooks[g_hookCount++] = { pid, tid, hk };
@@ -335,7 +336,7 @@ static void HookPid(DWORD pid) {
     if (installed) {
         // 线程可能正阻塞在 GetMessage：投递 WM_NULL 把钩子过程叫起来完成 TSF 初始化
         for (int i = 0; i < acc.n; ++i) EnumThreadWindows(acc.tids[i], PostNullProc, 0);
-        Log("pid=%lu hooked %d new thread(s), total=%d", (unsigned long)pid, installed, g_hookCount);
+        Log("pid=%lu app=%s hooked %d new thread(s), total=%d", (unsigned long)pid, app ? app : "?", installed, g_hookCount);
     }
 }
 
@@ -380,7 +381,7 @@ static BOOL CALLBACK RescanProc(HWND h, LPARAM) {
     if (!pid) return TRUE;
     char app[64];
     if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return TRUE;
-    if (ShouldHook(app)) HookPid(pid);
+    if (ShouldHook(app)) HookPid(pid, app);
     return TRUE;
 }
 
@@ -456,6 +457,19 @@ static void BuildTrayTip() {
     swprintf_s(g_trayTip, L"TypeStat · %s", mode);
 }
 
+// 托盘图标：资源 ID 1（src/app.rc）。按通知区域实际尺寸取图（100%=16，200%=32），
+// 直接取 SM_CXSMICON 避免系统二次缩放；资源缺失时退回系统默认图标。
+static HICON TrayIcon() {
+    static HICON s_ico = nullptr;
+    if (s_ico) return s_ico;
+    int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
+    HICON h = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1),
+                                IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (!h) h = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+    s_ico = h;
+    return h;
+}
+
 static void TrayAdd() {
     BuildTrayTip();
     NOTIFYICONDATAW nid = {};
@@ -464,7 +478,7 @@ static void TrayAdd() {
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+    nid.hIcon = TrayIcon();
     wcscpy_s(nid.szTip, g_trayTip);
     g_trayOk = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     if (g_trayOk) {
@@ -547,10 +561,13 @@ static void HandleForeground(HWND hwnd) {
     if (_strnicmp(app, "typestat", 8) == 0) return;
     if (IsShellNoise(app)) return;
 
-    if (strcmp(app, g_curApp) != 0) { strncpy_s(g_curApp, app, _TRUNCATE); }
+    if (strcmp(app, g_curApp) != 0) {
+        strncpy_s(g_curApp, app, _TRUNCATE);
+        Log("fg app=%s hook=%d", app, ShouldHook(app) ? 1 : 0);
+    }
 
     if (ShouldHook(app)) {
-        HookPid(pid);
+        HookPid(pid, app);
         if (g_newApp == NA_AUTO) return;   // 自动模式不打扰
         return;
     }
@@ -575,7 +592,7 @@ struct Agg {
 
 static int ReadEvents(Agg* out, int maxOut, unsigned long long* totalRecords, unsigned long long* fileBytes) {
     wchar_t path[MAX_PATH];
-    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_EVENT_NAME);
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dataDir, TS_EVENT_NAME);
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
     *totalRecords = 0; *fileBytes = 0; 
@@ -654,7 +671,7 @@ static void PrintStats(bool reset) {
             }
         }
         wchar_t path[MAX_PATH];
-        swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_EVENT_NAME);
+        swprintf_s(path, MAX_PATH, L"%s\\%s", g_dataDir, TS_EVENT_NAME);
         // 必须允许共享：DLL 正持有 FILE_APPEND_DATA 句柄
         HANDLE h = CreateFileW(path, GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -703,7 +720,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 HWND fg = GetForegroundWindow();
                 DWORD pid = 0;
                 if (fg) GetWindowThreadProcessId(fg, &pid);
-                if (pid) HookPid(pid);
+                if (pid) HookPid(pid, app);
                 wchar_t m[160];
                 swprintf_s(m, L"已添加「%S」，立即生效", app);
                 TrayBalloon(L"TypeStat", m);
@@ -727,7 +744,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 char app[64] = {0};
                 if (pid && ExeNameOf(pid, app, sizeof(app)) && *app) {
                     AddWhitelist(app);
-                    HookPid(pid);
+                    HookPid(pid, app);
                     wchar_t msg[160];
                     swprintf_s(msg, L"已添加「%S」，立即生效", app);
                     TrayBalloon(L"TypeStat", msg);
@@ -795,6 +812,7 @@ int main(int argc, char** argv) {
     // 数据目录固定用 %ProgramData%\TypeStat（DLL 与加载器必须一致）
     wchar_t dataDir[MAX_PATH];
     if (!TsDataDir(dataDir, MAX_PATH)) return 2;
+    wcscpy_s(g_dataDir, dataDir);   // 事件文件在数据目录，与 DLL 写入位置保持一致
 
     for (int i = 1; i < argc; ++i) {
         if (_stricmp(argv[i], "--stats") == 0) {

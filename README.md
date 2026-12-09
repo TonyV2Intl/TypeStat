@@ -2,7 +2,7 @@
 
 > 一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
 >
-> 当前版本 **v0.5.7（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
+> 当前版本 **v0.5.8（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
 
 采集走 TSF（Text Services Framework），在输入法把文字送进编辑框的那一刻记一个字符数。
 事件按 40 字节定长追加到本地文件，由单独的聚合进程入库（SQLite），界面只读本机 HTTP 接口。
@@ -136,7 +136,7 @@ GitHub Releases 手动下载；任何失败都可以重试。
 
 ## 安装
 
-从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.7-win64.zip`，解压后执行：
+从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.8-win64.zip`，解压后执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart
@@ -171,7 +171,9 @@ pip3 install ziglang          # 提供 zig
 deploy/package.sh             # 生成 dist/TypeStat-<ver>-win64.zip
 ```
 
-六个步骤：SQLite amalgamation + miniz → 核心 DLL → 加载器 → 聚合服务 → 更新器 → 统计界面。
+七个步骤：图标资源 → SQLite amalgamation + miniz → 核心 DLL → 加载器 → 聚合服务 → 更新器 → 统计界面。
+图标由 `tools/gen_icon.py` 从 `assets/icon/app.svg` 生成 9 个尺寸的 `src/app.ico`，
+再经 `src/app.rc` 编进四个 exe（资源 ID 1），任务栏、Alt+Tab、资源管理器、托盘共用一份。
 `package.sh` 会检查 5 个二进制的 PE 安全目录，带任何 Authenticode 签名（包括测试证书）都会拒绝打包。
 
 ---
@@ -179,7 +181,8 @@ deploy/package.sh             # 生成 dist/TypeStat-<ver>-win64.zip
 ## 目录结构
 
 ```
-src/          核心 DLL、加载器、聚合服务、统计界面
+src/          核心 DLL、加载器、聚合服务、统计界面、图标资源（app.rc / app.ico）
+assets/       图标源文件（SVG / ICO / 256px PNG）
 deploy/       安装 / 卸载 / 自检脚本与打包脚本
 tools/        交叉编译辅助、远程执行、文档转换
 tests/        记事本 / Chrome / Word / 时序 / 卸载等场景脚本

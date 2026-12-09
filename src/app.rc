@@ -1,0 +1,4 @@
+#include <windows.h>
+
+// 应用图标：ID 1，Explorer/任务栏/托盘共用
+1 ICON "app.ico"

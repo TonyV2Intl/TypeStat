@@ -45,6 +45,15 @@ struct CtxState {
     uint64_t    lastTick = 0;
 };
 
+// 一个线程最多同时挂 4 个 context 的编辑 sink。
+// Chrome / Windows Terminal 会不断推入新 context（新标签页、新面板），
+// 只保留一个"当前 context"的话，切过去之后就再也收不到事件了。
+struct CtxSink {
+    ITfContext* ctx    = nullptr;
+    DWORD       cookie = TF_INVALID_COOKIE;
+    uint64_t    last   = 0;
+};
+
 struct ThreadState {
     DWORD          tid      = 0;
     volatile LONG  state    = 0;      // 0=新建 1=初始化中 2=就绪 3=失败
@@ -52,8 +61,10 @@ struct ThreadState {
     UINT_PTR       timerId    = 0;    // 线程定时器 id，0 表示未挂
     ITfThreadMgr*  tm       = nullptr;
     ITfDocumentMgr* dm      = nullptr;
-    ITfContext*    ctx      = nullptr;
-    DWORD          cookieEdit  = TF_INVALID_COOKIE;
+    CtxSink        sinks[4];
+    ITfContext*    pending     = nullptr;   // 待挂载的 context（已 AddRef）
+    UINT_PTR       attachTimer = 0;
+    int            attachTry   = 0;
     DWORD          cookieFocus = TF_INVALID_COOKIE;
     CtxState       ctxs[8];
     bool           stopDone = false;
@@ -83,31 +94,50 @@ static void Dbg(const char* fmt, ...) {
     CloseHandle(h);
 }
 
-// ---------- 初始化诊断 ----------
-// 每个宿主进程只写「成功一次 / 失败一次」两行，不含任何用户输入内容。
-// 0.5.1 之后统计静默失效时，这行日志能直接区分"没挂钩"和"TSF 没起来"。
-static volatile LONG g_diagOk = 0, g_diagFail = 0;
+// ---------- 诊断日志 ----------
+// 只写「每类事件第一次」和最终汇总：不含任何用户输入内容，体积可忽略。
+// 0.5.7 之前统计静默失效时，只能看到 init ok，无法区分"没挂上 context"
+// 和"挂上了但收不到编辑"，这里把两者分开记，下一次排障不用猜。
+static volatile LONG g_diagOk = 0, g_diagFail = 0, g_diagAttachOk = 0,
+                    g_diagAttachFail = 0, g_diagEdit = 0, g_diagCount = 0,
+                    g_diagSuppress = 0;
 
-static void DiagInit(const char* result, long hr) {
-    volatile LONG* flag = (hr == 0) ? &g_diagOk : &g_diagFail;
-    if (InterlockedExchange(flag, 1)) return;
+static void DiagWrite(const char* text, int n) {
+    if (n <= 0) return;
     wchar_t dir[MAX_PATH] = {0}, path[MAX_PATH] = {0};
     if (!TsDataDir(dir, MAX_PATH)) return;
     swprintf_s(path, MAX_PATH, L"%s\\core.log", dir);
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, text, (DWORD)n, &w, nullptr);
+    CloseHandle(h);
+}
+
+static void DiagOnce(volatile LONG* flag, const char* fmt, ...) {
+    if (InterlockedExchange(flag, 1)) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char buf[512];
+    int n = sprintf_s(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d [%lu] ",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                      (unsigned long)GetCurrentThreadId());
+    va_list ap; va_start(ap, fmt);
+    n += vsnprintf_s(buf + n, sizeof(buf) - n, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n > 0 && n < (int)sizeof(buf) - 2) { buf[n++] = '\r'; buf[n++] = '\n'; DiagWrite(buf, n); }
+}
+
+static void DiagInit(const char* result, long hr) {
+    volatile LONG* flag = (hr == 0) ? &g_diagOk : &g_diagFail;
+    if (InterlockedExchange(flag, 1)) return;
     SYSTEMTIME st; GetLocalTime(&st);
     char buf[256];
     int n = sprintf_s(buf, sizeof(buf),
                       "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s hr=0x%08lX\r\n",
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                       (unsigned long)GetCurrentThreadId(), result, g_app, (unsigned long)hr);
-    if (n > 0) {
-        DWORD w = 0;
-        WriteFile(h, buf, (DWORD)n, &w, nullptr);
-    }
-    CloseHandle(h);
+    DiagWrite(buf, n);
 }
 
 // ---------- 事件落盘 ----------
@@ -150,7 +180,10 @@ static bool TsSuppressed() {
         }
         if (!g_shared) return false;
     }
-    if (g_shared->paused) return true;
+    if (g_shared->paused) {
+        DiagOnce(&g_diagSuppress, "suppress app=%s reason=paused", g_app);
+        return true;
+    }
 
     LONG n = g_shared->wlCount;
     if (n <= 0 || !g_app[0]) return false;
@@ -158,11 +191,15 @@ static bool TsSuppressed() {
     for (LONG i = 0; i < n; ++i) {
         if (_stricmp(g_shared->wl[i], g_app) == 0) return false;
     }
+    DiagOnce(&g_diagSuppress, "suppress app=%s reason=not-in-whitelist n=%ld", g_app, (long)n);
     return true;   // 名单非空且自己不在其中
 }
 
 static void Emit(uint16_t kind, uint16_t flags, uint32_t chars) {
     if (TsSuppressed()) return;   // 暂停中，或本进程已被移出白名单
+
+    if (chars > 0 && (kind == TK_COMMIT || kind == TK_PASSTHRU || kind == TK_BULK))
+        DiagOnce(&g_diagCount, "count#1 app=%s kind=%u chars=%u", g_app, kind, chars);
 
     switch (kind) {
     case TK_COMMIT:   InterlockedIncrement(&g_sumCommit);   break;
@@ -286,6 +323,9 @@ struct SinkHolder {
 
 static SinkHolder g_sinks[8];   // 与 g_slots 同下标
 
+static void ScheduleAttach(ThreadState* ts, ITfContext* ctx);
+static void CALLBACK AttachTimer(HWND, UINT, UINT_PTR, DWORD);
+
 class CEditSink final : public ITfTextEditSink {
     LONG         _ref = 1;
     ThreadState* _ts;
@@ -313,12 +353,15 @@ public:
         if (g_evtStop && WaitForSingleObject(g_evtStop, 0) == WAIT_OBJECT_0) {
             if (!_ts->stopDone) {
                 _ts->stopDone = true;
-                ITfSource* src = nullptr;
-                if (_ts->ctx && SUCCEEDED(_ts->ctx->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
-                    if (_ts->cookieEdit != TF_INVALID_COOKIE) src->UnadviseSink(_ts->cookieEdit);
-                    src->Release();
+                for (auto& cs : _ts->sinks) {
+                    if (!cs.ctx) continue;
+                    ITfSource* src = nullptr;
+                    if (SUCCEEDED(cs.ctx->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+                        if (cs.cookie != TF_INVALID_COOKIE) src->UnadviseSink(cs.cookie);
+                        src->Release();
+                    }
+                    cs.cookie = TF_INVALID_COOKIE;
                 }
-                _ts->cookieEdit = TF_INVALID_COOKIE;
                 Emit(TK_STOP, TF_STOPPED, 0);
                 Dbg("stop: sink unadvised");
             }
@@ -348,6 +391,11 @@ public:
             en->Release();
         }
         if (pComp) pComp->Release();
+
+        // 第一次收到编辑回调：这行出现就说明 sink 真的挂对了 context，
+        // 后面如果仍然没有 count#1，问题就落在字符判定而不是挂载上。
+        DiagOnce(&g_diagEdit, "edit#1 app=%s ranges=%lu chars=%lu comp=%d kbd=%d",
+                 g_app, ranges, chars, comp, kbd ? 1 : 0);
 
         // 空事件：不改状态、不计数（Chrome 每次按键都会来一条）
         if (ranges == 0) {
@@ -414,9 +462,24 @@ public:
         return (ULONG)n;
     }
 
-    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    // 所有 TSF 客户端的"挂载"动作都推迟到定时器里做，不在 TSF 自己的回调栈上
+    // 调 AdviseSink/GetFocus：那既可能重入，也曾把宿主卡住。
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr* dim) override {
+        if (!dim) return S_OK;
+        ITfContext* ctx = nullptr;
+        if (SUCCEEDED(dim->GetTop(&ctx)) && ctx) {
+            ScheduleAttach(_ts, ctx);
+            ctx->Release();
+        }
+        return S_OK;
+    }
     STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
-    STDMETHODIMP OnPushContext(ITfContext*) override { return S_OK; }
+    STDMETHODIMP OnPushContext(ITfContext* pic) override {
+        // 新标签页 / 新面板推入 context 时唯一可靠的信号：
+        // TSF 的 OnSetFocus 只在"线程级焦点变化"时来，同一窗口内切标签不会触发。
+        ScheduleAttach(_ts, pic);
+        return S_OK;
+    }
     STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
 
     STDMETHODIMP OnSetFocus(ITfDocumentMgr* dimFocus, ITfDocumentMgr*) override {
@@ -427,46 +490,119 @@ public:
             // 注意：同一进程内切换编辑框（ctx 变化）不算离开——那种情况 IME 会
             // 正常走 commit/cancel，若在这里置位会把下一次组合更新误判成落字。
             _ts->focusLost = false;
-            AttachToContext(_ts, ctx);
+            ScheduleAttach(_ts, ctx);
             ctx->Release();
         }
         return S_OK;
     }
-
-    static void AttachToContext(ThreadState* ts, ITfContext* ctx);
 };
 
-void CFocusSink::AttachToContext(ThreadState* ts, ITfContext* ctx) {
+// ---------- context 挂载 ----------
+// 0.5.1 起每个进程只挂 1~4 个线程，而初始化那一刻 GetFocus 可能还是空的
+// （窗口刚出现、焦点还没落到文档上）。旧代码只在那一次机会里挂 context，
+// 挂不上就永远沉默：init ok 有日志，但一条编辑都收不到。这里改成：
+//   1) 初始化后延迟 40ms 再取一次焦点并挂载；
+//   2) OnPushContext / OnSetFocus / OnInitDocumentMgr 都投递挂载请求；
+//   3) 仍然没有 context 时按 500ms 退避重试，最多约 20 秒。
+static void AttachCtx(ThreadState* ts, ITfContext* ctx) {
     if (!ts || !ctx) return;
-    if (ts->ctx == ctx && ts->cookieEdit != TF_INVALID_COOKIE) return;
 
-    if (ts->ctx) {
+    int freeIdx = -1, lru = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (ts->sinks[i].ctx == ctx) { ts->sinks[i].last = ++g_tick; return; }
+        if (!ts->sinks[i].ctx && freeIdx < 0) freeIdx = i;
+        if (ts->sinks[i].ctx && ts->sinks[i].last < ts->sinks[lru].last) lru = i;
+    }
+
+    int idx = (freeIdx >= 0) ? freeIdx : lru;
+    CtxSink& s = ts->sinks[idx];
+    if (s.ctx) {
         ITfSource* old = nullptr;
-        if (SUCCEEDED(ts->ctx->QueryInterface(IID_ITfSource, (void**)&old)) && old) {
-            if (ts->cookieEdit != TF_INVALID_COOKIE) old->UnadviseSink(ts->cookieEdit);
+        if (SUCCEEDED(s.ctx->QueryInterface(IID_ITfSource, (void**)&old)) && old) {
+            if (s.cookie != TF_INVALID_COOKIE) old->UnadviseSink(s.cookie);
             old->Release();
         }
-        ts->ctx->Release();
-        ts->ctx = nullptr;
-        ts->cookieEdit = TF_INVALID_COOKIE;
+        s.ctx->Release();
+        s.ctx = nullptr;
+        s.cookie = TF_INVALID_COOKIE;
     }
 
     ITfSource* src = nullptr;
-    if (FAILED(ctx->QueryInterface(IID_ITfSource, (void**)&src)) || !src) return;
-
-    int idx = (int)(ts - g_slots);
-    if (!g_sinks[idx].edit) g_sinks[idx].edit = new CEditSink(ts);
+    if (FAILED(ctx->QueryInterface(IID_ITfSource, (void**)&src)) || !src) {
+        DiagOnce(&g_diagAttachFail, "attach fail app=%s reason=no-itfsource ctx=%p",
+                 g_app, (void*)ctx);
+        return;
+    }
+    int slot = (int)(ts - g_slots);
+    if (!g_sinks[slot].edit) g_sinks[slot].edit = new CEditSink(ts);
 
     DWORD cookie = TF_INVALID_COOKIE;
     HRESULT hr = src->AdviseSink(IID_ITfTextEditSink,
-                                 static_cast<ITfTextEditSink*>(g_sinks[idx].edit), &cookie);
+                                 static_cast<ITfTextEditSink*>(g_sinks[slot].edit), &cookie);
     src->Release();
-    if (SUCCEEDED(hr)) {
-        ts->ctx = ctx; ctx->AddRef();
-        ts->cookieEdit = cookie;
-        Dbg("attach ctx=%p cookie=%lu", (void*)ctx, (unsigned long)cookie);
+    if (FAILED(hr)) {
+        DiagOnce(&g_diagAttachFail, "attach fail app=%s hr=0x%08X ctx=%p",
+                 g_app, (unsigned)hr, (void*)ctx);
+        return;
+    }
+    s.ctx = ctx; ctx->AddRef();
+    s.cookie = cookie;
+    s.last = ++g_tick;
+    DiagOnce(&g_diagAttachOk, "attach ok app=%s ctx=%p cookie=%lu slot=%d",
+             g_app, (void*)ctx, (unsigned long)cookie, idx);
+}
+
+static void ScheduleAttach(ThreadState* ts, ITfContext* ctx) {
+    if (!ts) return;
+    if (ctx) {
+        if (ts->pending) ts->pending->Release();
+        ctx->AddRef();
+        ts->pending = ctx;
+    }
+    if (!ts->attachTimer) ts->attachTimer = SetTimer(nullptr, 0, 40, AttachTimer);
+}
+
+static void CALLBACK AttachTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
+    if (!ts) return;
+    ts->attachTimer = 0;
+    // 收到停止信号就别再排下一次：加载器会紧接着卸载钩子，残留定时器没有意义
+    if (ts->state != 2 || ts->stopDone ||
+        (g_evtStop && WaitForSingleObject(g_evtStop, 0) == WAIT_OBJECT_0)) {
+        if (ts->pending) { ts->pending->Release(); ts->pending = nullptr; }
+        return;
+    }
+
+    if (ts->pending) {
+        ITfContext* c = ts->pending;
+        ts->pending = nullptr;
+        AttachCtx(ts, c);
+        c->Release();
+    }
+
+    bool any = false;
+    for (auto& s : ts->sinks) if (s.ctx) { any = true; break; }
+
+    // 一个都没挂上：补取一次焦点。初始化那一刻窗口往往还没有文档焦点，
+    // 这是 0.5.1 之后"init ok 但零事件"的主因。
+    if (!any && ts->tm) {
+        ITfDocumentMgr* dm = nullptr;
+        if (SUCCEEDED(ts->tm->GetFocus(&dm)) && dm) {
+            ITfContext* c = nullptr;
+            if (SUCCEEDED(dm->GetTop(&c)) && c) { AttachCtx(ts, c); c->Release(); }
+            dm->Release();
+        }
+        for (auto& s : ts->sinks) if (s.ctx) { any = true; break; }
+    }
+
+    if (any) {
+        ts->attachTry = 0;
+    } else if (++ts->attachTry <= 40) {      // 500ms × 40 ≈ 20 秒
+        ts->attachTimer = SetTimer(nullptr, 0, 500, AttachTimer);
     } else {
-        Dbg("AdviseSink failed hr=0x%08X", (unsigned)hr);
+        DiagOnce(&g_diagAttachFail, "attach fail app=%s reason=no-context after %d tries",
+                 g_app, ts->attachTry);
     }
 }
 
@@ -519,9 +655,12 @@ static void InitOnUIThread(ThreadState* ts) {
         ts->dm = dm;
         ITfContext* ctx = nullptr;
         if (SUCCEEDED(dm->GetTop(&ctx)) && ctx) {
-            CFocusSink::AttachToContext(ts, ctx);
+            ScheduleAttach(ts, ctx);
             ctx->Release();
         }
+    } else {
+        // 窗口刚出现时文档焦点往往还没建立，交给重试定时器补挂
+        ScheduleAttach(ts, nullptr);
     }
 
     ts->state = 2;
@@ -610,6 +749,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         break;
     }
     case DLL_PROCESS_DETACH:
+        // 注意：DllMain 里不做任何文件 I/O（持有 loader lock，容易死锁），
+        // 统计总计改为通过 events.dat 的记录数核对。
         if (g_evtFile != INVALID_HANDLE_VALUE) { CloseHandle(g_evtFile); g_evtFile = INVALID_HANDLE_VALUE; }
         if (g_mtxLog) { CloseHandle(g_mtxLog); g_mtxLog = nullptr; }
         if (g_evtStop) { CloseHandle(g_evtStop); g_evtStop = nullptr; }
