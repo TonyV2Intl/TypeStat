@@ -1,8 +1,8 @@
 {
-  "version": "0.5.11",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.11/TypeStat-0.5.11-win64.zip",
-  "changelog": "修记事本零统计：0.5.8 把 TSF 挂载整体挪到 40ms 定时器，恰好错过记事本这类窗口唯一有文档焦点的时刻，日志表现为 init ok 后连续 41 次 no-context。本版恢复初始化结束时的同步挂载，并在收到 WM_KEYDOWN / WM_CHAR 时就地再试一次；对单窗口线程的进程额外补挂 3 个输入线程。诊断新增 cls=（窗口类名）、attach miss（含 HRESULT）、fg_pid/fg_tid，可直接区分经典记事本与 WinUI 3 的独立输入线程。真机验证 48/48。",
-  "sha256": "31028f1f3f25763bf077d3b7d9dc8131a3acc7964fe9666011790f7b619de75e",
-  "size": 1872648,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.11"
+  "version": "0.5.12",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.12/TypeStat-0.5.12-win64.zip",
+  "changelog": "记事本零统计的真正原因：初始化时无条件调用 ITfThreadMgr::Activate，如果那一刻焦点还在主窗口、编辑区还没建出文档管理器，TSF 就把线程判定为没有输入目标，此后宿主也不再建文档管理器，GetFocus 永远返回 S_FALSE。本版改成先 EnumDocumentMgrs 只读探测，有文档管理器才激活；没有就完全不激活，每 300ms 再看一次并在按键时就地重试；若激活后仍取不到焦点立即 Deactivate 撤回。init 行新增 dm=0/1 标记。真机验证 11/11、18/18、8/8。",
+  "sha256": "e33c1dce5992f74b341badbd9d91ffbcfe86ac8c03d12f446db63a5b6f3f567b",
+  "size": 1872871,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.12"
 }

@@ -77,6 +77,7 @@ struct ThreadState {
     WPARAM         lastImeCh   = 0;     // 最近一条 WM_IME_CHAR（用于吞掉随后的同值 WM_CHAR）
     DWORD          lastImeTick = 0;
     DWORD          lastAttachTry = 0;    // 上一次「按键时就地挂载」的时刻（限频用）
+    bool           activated   = false;  // 本线程的 TSF 会话是否已由我们激活
 };
 
 static ThreadState g_slots[8];
@@ -149,16 +150,16 @@ static void DiagOnce(volatile LONG* flag, const char* fmt, ...) {
     if (n > 0 && n < (int)sizeof(buf) - 2) { buf[n++] = '\r'; buf[n++] = '\n'; DiagWrite(buf, n); }
 }
 
-static void DiagInit(const char* result, long hr) {
+static void DiagInit(const char* result, long hr, int dm) {
     volatile LONG* flag = (hr == 0) ? &g_diagOk : &g_diagFail;
     if (InterlockedExchange(flag, 1)) return;
     SYSTEMTIME st; GetLocalTime(&st);
     char buf[320];
     int n = sprintf_s(buf, sizeof(buf),
-                      "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s cls=%s hr=0x%08lX\r\n",
+                      "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s cls=%s hr=0x%08lX dm=%d\r\n",
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                       (unsigned long)GetCurrentThreadId(), result, g_app, FocusCls(),
-                      (unsigned long)hr);
+                      (unsigned long)hr, dm);
     DiagWrite(buf, n);
 }
 
@@ -536,6 +537,36 @@ public:
 };
 
 // ---------- context 挂载 ----------
+// 0.5.12 之前这里踩了一个很深的坑：初始化时无条件调用 ITfThreadMgr::Activate。
+// 真机日志的对照非常明确——
+//   18:59:06 [4684] init ok cls=RichEditD2DPT → attach ok → count#1 chars=1
+//   19:06:39 [3148] init ok cls=Notepad       → attach miss hr=0x00000001（S_FALSE）
+//                                                  → 41 次重试全空，零统计
+// 差别只在 Activate 那一刻文档管理器建没建。TSF 的线程管理器一旦被一个
+// "焦点还不在任何文档上"的客户端激活，这个线程就被判定为没有文本输入目标，
+// 此后即使焦点进了 RichEdit，宿主也不会再建 document manager，GetFocus
+// 永远返回 S_FALSE。RichEdit/Word/Chrome 都是自己 Activate 自己建 dm 的，
+// 我们抢先激活反而把它们顶掉了。
+// 所以改成「先看有没有 dm，有才激活」：EnumDocumentMgrs 是只读查询，
+// 没有任何副作用，可以安全地反复调用。
+static bool CtxAttached(ThreadState* ts) {
+    if (!ts) return false;
+    for (auto& s : ts->sinks) if (s.ctx) return true;
+    return false;
+}
+
+static bool HasDocMgr(ITfThreadMgr* tm) {
+    if (!tm) return false;
+    IEnumTfDocumentMgrs* e = nullptr;
+    if (FAILED(tm->EnumDocumentMgrs(&e)) || !e) return false;
+    ITfDocumentMgr* d = nullptr;
+    ULONG got = 0;
+    e->Next(1, &d, &got);
+    e->Release();
+    if (got && d) { d->Release(); return true; }
+    return false;
+}
+
 // 0.5.1 起每个进程只挂 1~4 个线程，而初始化那一刻 GetFocus 可能还是空的
 // （窗口刚出现、焦点还没落到文档上）。旧代码只在那一次机会里挂 context，
 // 挂不上就永远沉默：init ok 有日志，但一条编辑都收不到。这里改成：
@@ -590,22 +621,54 @@ static void AttachCtx(ThreadState* ts, ITfContext* ctx) {
              g_app, (void*)ctx, (unsigned long)cookie, idx);
 }
 
-// 同步尝试一次挂载：GetFocus → GetTop → AdviseSink。
-// 两个时机必须用它：
-//   1) 初始化刚结束（0.5.7 的行为）——CUAS 桥接的窗口只在这段时间里有文档焦点；
-//   2) 收到键盘消息时——焦点可能是随这次输入才建立的，等 500ms 定时器再取已经晚了。
-// 0.5.8 把这两处都交给延迟定时器，结果记事本这类窗口连续 41 次取不到焦点：
-// 定时器回调跑在消息循环空闲时刻，那时 TSF 焦点可能已经被回收。
-static void TryAttachNow(ThreadState* ts, const char* why) {
-    if (!ts || ts->state != 2 || !ts->tm || ts->stopDone) return;
-    for (auto& s : ts->sinks) if (s.ctx) return;         // 已经挂上了，不必再试
+// 焦点 sink 只在"我们确实占着这个 TSF 会话"时注册，避免在未激活的
+// 线程管理器上留下回调（那种状态下回调也不会来，纯属浪费）。
+static void AdviseFocusSink(ThreadState* ts) {
+    if (!ts || !ts->tm || ts->cookieFocus != TF_INVALID_COOKIE) return;
+    ITfSource* tmSrc = nullptr;
+    if (FAILED(ts->tm->QueryInterface(IID_ITfSource, (void**)&tmSrc)) || !tmSrc) return;
+    int idx = (int)(ts - g_slots);
+    if (!g_sinks[idx].focus) g_sinks[idx].focus = new CFocusSink(ts);
+    DWORD c = TF_INVALID_COOKIE;
+    if (SUCCEEDED(tmSrc->AdviseSink(IID_ITfThreadMgrEventSink,
+                                    static_cast<ITfThreadMgrEventSink*>(g_sinks[idx].focus), &c)))
+        ts->cookieFocus = c;
+    tmSrc->Release();
+}
+
+// 同步尝试一次挂载：确认有 dm → 激活 → GetFocus → GetTop → AdviseSink。
+// 三个时机用它：初始化刚结束、轮询定时器、收到键盘消息。
+// 关键约束：HasDocMgr 为假时绝不 Activate（原因见文件上方那段真机日志）。
+// 返回 true 表示这次真的挂上了。
+static bool TryAttachNow(ThreadState* ts, const char* why) {
+    if (!ts || ts->state != 2 || !ts->tm || ts->stopDone) return false;
+    if (CtxAttached(ts)) return true;                    // 已经挂上了，不必再试
+
+    if (!HasDocMgr(ts->tm)) {
+        DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s reason=no-dm cls=%s",
+                 g_app, why, FocusCls());
+        return false;
+    }
+
+    TfClientId cid = 0;
+    HRESULT hrAct = ts->tm->Activate(&cid);
+    if (FAILED(hrAct)) {
+        DiagOnce(&g_diagAttachFail, "attach fail app=%s reason=activate hr=0x%08X",
+                 g_app, (unsigned)hrAct);
+        return false;
+    }
+    ts->activated = true;
+    AdviseFocusSink(ts);
 
     ITfDocumentMgr* dm = nullptr;
     HRESULT hr = ts->tm->GetFocus(&dm);
     if (FAILED(hr) || !dm) {
+        // 只有"这次是我们激活的"才撤回；应用自己已经激活（S_FALSE）时
+        // 撤回会把它的 TSF 会话一起打断。
+        if (hrAct == S_OK) { ts->tm->Deactivate(); ts->activated = false; }
         DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s hr=0x%08X cls=%s",
                  g_app, why, (unsigned)hr, FocusCls());
-        return;
+        return false;
     }
     ITfContext* c = nullptr;
     HRESULT hrTop = dm->GetTop(&c);
@@ -613,11 +676,12 @@ static void TryAttachNow(ThreadState* ts, const char* why) {
         DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s reason=no-top hr=0x%08X cls=%s",
                  g_app, why, (unsigned)hrTop, FocusCls());
         dm->Release();
-        return;
+        return false;
     }
     AttachCtx(ts, c);
     c->Release();
     dm->Release();
+    return CtxAttached(ts);
 }
 
 static void ScheduleAttach(ThreadState* ts, ITfContext* ctx) {
@@ -645,29 +709,25 @@ static void CALLBACK AttachTimer(HWND, UINT, UINT_PTR id, DWORD) {
     if (ts->pending) {
         ITfContext* c = ts->pending;
         ts->pending = nullptr;
+        // 有明确的 context：先让会话激活，再挂。Activate 失败也照样挂——
+        // context 本身有效，AdviseSink 不依赖客户端 id。
+        if (!ts->activated) {
+            TfClientId cid = 0;
+            if (SUCCEEDED(ts->tm->Activate(&cid))) {
+                ts->activated = true;
+                AdviseFocusSink(ts);
+            }
+        }
         AttachCtx(ts, c);
         c->Release();
     }
 
-    bool any = false;
-    for (auto& s : ts->sinks) if (s.ctx) { any = true; break; }
+    if (!CtxAttached(ts)) TryAttachNow(ts, "timer");
 
-    // 一个都没挂上：补取一次焦点。初始化那一刻窗口往往还没有文档焦点，
-    // 这是 0.5.1 之后"init ok 但零事件"的主因。
-    if (!any && ts->tm) {
-        ITfDocumentMgr* dm = nullptr;
-        if (SUCCEEDED(ts->tm->GetFocus(&dm)) && dm) {
-            ITfContext* c = nullptr;
-            if (SUCCEEDED(dm->GetTop(&c)) && c) { AttachCtx(ts, c); c->Release(); }
-            dm->Release();
-        }
-        for (auto& s : ts->sinks) if (s.ctx) { any = true; break; }
-    }
-
-    if (any) {
+    if (CtxAttached(ts)) {
         ts->attachTry = 0;
-    } else if (++ts->attachTry <= 40) {      // 500ms × 40 ≈ 20 秒
-        ts->attachTimer = SetTimer(nullptr, 0, 500, AttachTimer);
+    } else if (++ts->attachTry <= 100) {     // 300ms × 100 = 30 秒
+        ts->attachTimer = SetTimer(nullptr, 0, 300, AttachTimer);
     } else {
         DWORD fgPid = 0, fgTid = 0;
         if (HWND fg = GetForegroundWindow()) fgTid = GetWindowThreadProcessId(fg, &fgPid);
@@ -691,7 +751,7 @@ static void InitOnUIThread(ThreadState* ts) {
     if (GetEnvironmentVariableW(L"TYPESTAT_NO_TSF", noTsf, 8) > 0) {
         ts->state = 3;
         Emit(TK_INIT, 0, 0);
-        DiagInit("skip-tsf", 0);
+        DiagInit("skip-tsf", 0, 0);
         return;
     }
 
@@ -699,7 +759,7 @@ static void InitOnUIThread(ThreadState* ts) {
     if (hrCo == RPC_E_CHANGED_MODE) {
         ts->state = 3;
         Emit(TK_INIT_FAIL, TF_MTA, 0);
-        DiagInit("fail-mta", (long)hrCo);
+        DiagInit("fail-mta", (long)hrCo, 0);
         Dbg("CoInitializeEx RPC_E_CHANGED_MODE, abort");
         return;
     }
@@ -709,42 +769,20 @@ static void InitOnUIThread(ThreadState* ts) {
     if (FAILED(hr) || !ts->tm) {
         ts->state = 3;
         Emit(TK_INIT_FAIL, 0, 0);
-        DiagInit("fail-com", (long)hr);
+        DiagInit("fail-com", (long)hr, 0);
         Dbg("CoCreateInstance failed hr=0x%08X", (unsigned)hr);
         return;
     }
 
-    TfClientId cid = 0;
-    HRESULT hrAct = ts->tm->Activate(&cid);
-    if (FAILED(hrAct)) {
-        ts->state = 3;
-        Emit(TK_INIT_FAIL, 0, 0);
-        DiagInit("fail-activate", (long)hrAct);
-        return;
-    }
-
-    ITfSource* tmSrc = nullptr;
-    if (SUCCEEDED(ts->tm->QueryInterface(IID_ITfSource, (void**)&tmSrc)) && tmSrc) {
-        int idx = (int)(ts - g_slots);
-        if (!g_sinks[idx].focus) g_sinks[idx].focus = new CFocusSink(ts);
-        DWORD c = TF_INVALID_COOKIE;
-        if (SUCCEEDED(tmSrc->AdviseSink(IID_ITfThreadMgrEventSink,
-                                        static_cast<ITfThreadMgrEventSink*>(g_sinks[idx].focus), &c)))
-            ts->cookieFocus = c;
-        tmSrc->Release();
-    }
-
     ts->state = 2;
     Emit(TK_INIT, 0, 0);
-    DiagInit("ok", 0);
-    Dbg("init done clientId=%lu", (unsigned long)cid);
+    DiagInit("ok", 0, HasDocMgr(ts->tm) ? 1 : 0);
+    Dbg("init done tm=%p", (void*)ts->tm);
 
-    // 先按 0.5.7 的时机同步取一次焦点：记事本这类 CUAS 窗口的文档管理器
-    // 只在初始化那一刻存在，40ms 后再取就没了。取不到再交给重试定时器。
-    TryAttachNow(ts, "init");
-    bool anyCtx = false;
-    for (auto& s2 : ts->sinks) if (s2.ctx) { anyCtx = true; break; }
-    if (!anyCtx) ScheduleAttach(ts, nullptr);
+    // 先按 0.5.7 的时机同步挂一次：如果线程里已经有文档管理器（Word / 浏览器
+    // / 已经被输入过的记事本），这一次就能挂上；没有则交给轮询——但轮询里
+    // 也只查不激活，等宿主自己把 dm 建出来。
+    if (!TryAttachNow(ts, "init")) ScheduleAttach(ts, nullptr);
 }
 
 static ThreadState* GetSlot() {
@@ -835,17 +873,16 @@ static void OnHostMessage(ThreadState* ts, const MSG* m) {
     if (!isChar && !isKey) return;
     if (ts->stopDone) return;
 
-    // 用户开始打字了，而 TSF 还没挂上：就地取一次焦点。
-    // 记事本这类窗口的文档管理器只在输入发生的那一刻存在，等 500ms 的
-    // 重试定时器再取，焦点早就没了。限频 500ms，避免每次按键都做 COM 调用。
-    if (ts->state == 2 && ts->tm) {
-        bool attached = false;
-        for (auto& s2 : ts->sinks) if (s2.ctx) { attached = true; break; }
-        if (!attached) {
-            DWORD now = GetTickCount();
-            if (!ts->lastAttachTry || now - ts->lastAttachTry >= 500) {
-                ts->lastAttachTry = now;
-                TryAttachNow(ts, isKey ? "key" : "char");
+    // 用户开始打字了，而 TSF 还没挂上：就地试一次。
+    // 文档管理器通常在这一刻之前就已经由宿主建好，是挂载成功率最高的时机。
+    // 300ms 限频：一次按键会带出 KEYDOWN/CHAR 两条消息，不必每条都做 COM 调用。
+    if (ts->state == 2 && ts->tm && !CtxAttached(ts)) {
+        DWORD now = GetTickCount();
+        if (!ts->lastAttachTry || now - ts->lastAttachTry >= 300) {
+            ts->lastAttachTry = now;
+            if (TryAttachNow(ts, isKey ? "key" : "char")) {
+                ts->attachTry = 0;
+                if (ts->attachTimer) { KillTimer(nullptr, ts->attachTimer); ts->attachTimer = 0; }
             }
         }
     }
