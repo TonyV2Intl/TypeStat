@@ -76,6 +76,7 @@ struct ThreadState {
     UINT_PTR       flushTimer = 0;
     WPARAM         lastImeCh   = 0;     // 最近一条 WM_IME_CHAR（用于吞掉随后的同值 WM_CHAR）
     DWORD          lastImeTick = 0;
+    DWORD          lastAttachTry = 0;    // 上一次「按键时就地挂载」的时刻（限频用）
 };
 
 static ThreadState g_slots[8];
@@ -106,8 +107,21 @@ static void Dbg(const char* fmt, ...) {
 // 0.5.7 之前统计静默失效时，只能看到 init ok，无法区分"没挂上 context"
 // 和"挂上了但收不到编辑"，这里把两者分开记，下一次排障不用猜。
 static volatile LONG g_diagOk = 0, g_diagFail = 0, g_diagAttachOk = 0,
-                    g_diagAttachFail = 0, g_diagEdit = 0, g_diagCount = 0,
-                    g_diagSuppress = 0;
+                    g_diagAttachFail = 0, g_diagAttachMiss = 0, g_diagEdit = 0,
+                    g_diagCount = 0, g_diagSuppress = 0, g_diagFocusNull = 0;
+
+// 当前线程的焦点窗口类名（纯诊断）。记事本这类应用要区分是经典窗口
+// （Notepad / Edit）还是 WinUI 3（WinUIDesktopWin32WindowClass），
+// 两者的输入通道完全不同，光看进程名分不出来。
+static const char* FocusCls() {
+    static thread_local char s[64];
+    wchar_t w[64] = {0};
+    HWND f = GetFocus();
+    if (!f) f = GetForegroundWindow();
+    if (!f || !GetClassNameW(f, w, 64)) { strcpy_s(s, "-"); return s; }
+    if (!WideCharToMultiByte(CP_ACP, 0, w, -1, s, 64, nullptr, nullptr)) strcpy_s(s, "-");
+    return s;
+}
 
 static void DiagWrite(const char* text, int n) {
     if (n <= 0) return;
@@ -139,11 +153,12 @@ static void DiagInit(const char* result, long hr) {
     volatile LONG* flag = (hr == 0) ? &g_diagOk : &g_diagFail;
     if (InterlockedExchange(flag, 1)) return;
     SYSTEMTIME st; GetLocalTime(&st);
-    char buf[256];
+    char buf[320];
     int n = sprintf_s(buf, sizeof(buf),
-                      "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s hr=0x%08lX\r\n",
+                      "%04d-%02d-%02d %02d:%02d:%02d [%lu] init %s app=%s cls=%s hr=0x%08lX\r\n",
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
-                      (unsigned long)GetCurrentThreadId(), result, g_app, (unsigned long)hr);
+                      (unsigned long)GetCurrentThreadId(), result, g_app, FocusCls(),
+                      (unsigned long)hr);
     DiagWrite(buf, n);
 }
 
@@ -502,7 +517,11 @@ public:
     STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
 
     STDMETHODIMP OnSetFocus(ITfDocumentMgr* dimFocus, ITfDocumentMgr*) override {
-        if (!dimFocus) { _ts->focusLost = true; return S_OK; }
+        if (!dimFocus) {
+            _ts->focusLost = true;
+            DiagOnce(&g_diagFocusNull, "focus null app=%s", g_app);
+            return S_OK;
+        }
         ITfContext* ctx = nullptr;
         if (SUCCEEDED(dimFocus->GetTop(&ctx)) && ctx) {
             // 只要焦点落到了本线程的某个上下文，就不再是"离开"状态。
@@ -571,6 +590,36 @@ static void AttachCtx(ThreadState* ts, ITfContext* ctx) {
              g_app, (void*)ctx, (unsigned long)cookie, idx);
 }
 
+// 同步尝试一次挂载：GetFocus → GetTop → AdviseSink。
+// 两个时机必须用它：
+//   1) 初始化刚结束（0.5.7 的行为）——CUAS 桥接的窗口只在这段时间里有文档焦点；
+//   2) 收到键盘消息时——焦点可能是随这次输入才建立的，等 500ms 定时器再取已经晚了。
+// 0.5.8 把这两处都交给延迟定时器，结果记事本这类窗口连续 41 次取不到焦点：
+// 定时器回调跑在消息循环空闲时刻，那时 TSF 焦点可能已经被回收。
+static void TryAttachNow(ThreadState* ts, const char* why) {
+    if (!ts || ts->state != 2 || !ts->tm || ts->stopDone) return;
+    for (auto& s : ts->sinks) if (s.ctx) return;         // 已经挂上了，不必再试
+
+    ITfDocumentMgr* dm = nullptr;
+    HRESULT hr = ts->tm->GetFocus(&dm);
+    if (FAILED(hr) || !dm) {
+        DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s hr=0x%08X cls=%s",
+                 g_app, why, (unsigned)hr, FocusCls());
+        return;
+    }
+    ITfContext* c = nullptr;
+    HRESULT hrTop = dm->GetTop(&c);
+    if (FAILED(hrTop) || !c) {
+        DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s reason=no-top hr=0x%08X cls=%s",
+                 g_app, why, (unsigned)hrTop, FocusCls());
+        dm->Release();
+        return;
+    }
+    AttachCtx(ts, c);
+    c->Release();
+    dm->Release();
+}
+
 static void ScheduleAttach(ThreadState* ts, ITfContext* ctx) {
     if (!ts) return;
     if (ctx) {
@@ -620,8 +669,13 @@ static void CALLBACK AttachTimer(HWND, UINT, UINT_PTR id, DWORD) {
     } else if (++ts->attachTry <= 40) {      // 500ms × 40 ≈ 20 秒
         ts->attachTimer = SetTimer(nullptr, 0, 500, AttachTimer);
     } else {
-        DiagOnce(&g_diagAttachFail, "attach fail app=%s reason=no-context after %d tries",
-                 g_app, ts->attachTry);
+        DWORD fgPid = 0, fgTid = 0;
+        if (HWND fg = GetForegroundWindow()) fgTid = GetWindowThreadProcessId(fg, &fgPid);
+        DiagOnce(&g_diagAttachFail,
+                 "attach fail app=%s reason=no-context after %d tries cls=%s my_tid=%lu "
+                 "fg_pid=%lu fg_tid=%lu",
+                 g_app, ts->attachTry, FocusCls(), (unsigned long)ts->tid,
+                 (unsigned long)fgPid, (unsigned long)fgTid);
     }
 }
 
@@ -680,23 +734,17 @@ static void InitOnUIThread(ThreadState* ts) {
         tmSrc->Release();
     }
 
-    ITfDocumentMgr* dm = nullptr;
-    if (SUCCEEDED(ts->tm->GetFocus(&dm)) && dm) {
-        ts->dm = dm;
-        ITfContext* ctx = nullptr;
-        if (SUCCEEDED(dm->GetTop(&ctx)) && ctx) {
-            ScheduleAttach(ts, ctx);
-            ctx->Release();
-        }
-    } else {
-        // 窗口刚出现时文档焦点往往还没建立，交给重试定时器补挂
-        ScheduleAttach(ts, nullptr);
-    }
-
     ts->state = 2;
     Emit(TK_INIT, 0, 0);
     DiagInit("ok", 0);
     Dbg("init done clientId=%lu", (unsigned long)cid);
+
+    // 先按 0.5.7 的时机同步取一次焦点：记事本这类 CUAS 窗口的文档管理器
+    // 只在初始化那一刻存在，40ms 后再取就没了。取不到再交给重试定时器。
+    TryAttachNow(ts, "init");
+    bool anyCtx = false;
+    for (auto& s2 : ts->sinks) if (s2.ctx) { anyCtx = true; break; }
+    if (!anyCtx) ScheduleAttach(ts, nullptr);
 }
 
 static ThreadState* GetSlot() {
@@ -785,7 +833,24 @@ static void OnHostMessage(ThreadState* ts, const MSG* m) {
     bool isChar = (m->message == WM_CHAR || m->message == WM_IME_CHAR);
     bool isKey  = (m->message == WM_KEYDOWN);
     if (!isChar && !isKey) return;
-    if (ts->stopDone || TsfActive(ts)) return;
+    if (ts->stopDone) return;
+
+    // 用户开始打字了，而 TSF 还没挂上：就地取一次焦点。
+    // 记事本这类窗口的文档管理器只在输入发生的那一刻存在，等 500ms 的
+    // 重试定时器再取，焦点早就没了。限频 500ms，避免每次按键都做 COM 调用。
+    if (ts->state == 2 && ts->tm) {
+        bool attached = false;
+        for (auto& s2 : ts->sinks) if (s2.ctx) { attached = true; break; }
+        if (!attached) {
+            DWORD now = GetTickCount();
+            if (!ts->lastAttachTry || now - ts->lastAttachTry >= 500) {
+                ts->lastAttachTry = now;
+                TryAttachNow(ts, isKey ? "key" : "char");
+            }
+        }
+    }
+
+    if (TsfActive(ts)) return;
 
     if (isKey) {
         // 只记第一条按键：用来区分「钩子根本没挂到有消息的线程」和

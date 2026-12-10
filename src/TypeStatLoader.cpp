@@ -257,7 +257,7 @@ static bool ExeNameOf(DWORD pid, char* out, size_t cch) {
     return true;
 }
 
-struct TidAcc { DWORD pid; DWORD tids[8]; int n; };
+struct TidAcc { DWORD pid; DWORD tids[8]; wchar_t cls[8][64]; int n; };
 
 // 只收集"拥有可见顶层窗口"的线程——这是 UI 线程的可靠标志。
 // 必须过滤隐藏窗口：Chrome / Edge 有大量隐藏的消息窗口，把它们的工作线程
@@ -271,7 +271,11 @@ static BOOL CALLBACK CollectTidProc(HWND h, LPARAM lp) {
     DWORD tid = GetWindowThreadProcessId(h, &pid);
     if (pid != a->pid || !tid) return TRUE;
     for (int i = 0; i < a->n; ++i) if (a->tids[i] == tid) return TRUE;
-    if (a->n < 4) a->tids[a->n++] = tid;
+    if (a->n < 4) {
+        a->cls[a->n][0] = 0;
+        GetClassNameW(h, a->cls[a->n], 64);
+        a->tids[a->n++] = tid;
+    }
     return TRUE;
 }
 
@@ -298,6 +302,36 @@ static bool AlreadyHooked(DWORD pid, DWORD tid) {
     for (int i = 0; i < g_hookCount; ++i)
         if (g_hooks[i].pid == pid && g_hooks[i].tid == tid) return true;
     return false;
+}
+
+// WinUI 3 / UWP 的文本输入站点不一定在"拥有可见顶层窗口"的线程上：
+// 真机日志里 notepad.exe 的窗口线程 init ok，但 GetFocus 连续 41 次为空、
+// 一条 WM_KEYDOWN 都没有——输入根本不经过那条线程。这里对只有单个窗口
+// 线程的进程补挂最多 3 个线程，让输入线程也能被接管。钩子过程只在该线程
+// 真正调用 GetMessage 时才执行，挂错线程没有副作用（最多多重试一次初始化）。
+static void HookExtraThreads(DWORD pid, const char* app) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te; te.dwSize = sizeof(te);
+    int extra = 0;
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            DWORD tid = te.th32ThreadID;
+            if (AlreadyHooked(pid, tid) || HookFailedRecently(pid, tid)) continue;
+            if (g_hookCount >= MAX_HOOKS) break;
+            HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE,
+                                         (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
+                                         g_hDll, tid);
+            if (!hk) continue;
+            g_hooks[g_hookCount++] = { pid, tid, hk };
+            PostThreadMessageW(tid, WM_NULL, 0, 0);   // 叫醒阻塞在 GetMessage 的线程
+            if (++extra >= 3) break;
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    if (extra)
+        Log("pid=%lu app=%s hooked %d extra thread(s)", (unsigned long)pid, app ? app : "?", extra);
 }
 
 static void HookPid(DWORD pid, const char* app) {
@@ -336,7 +370,13 @@ static void HookPid(DWORD pid, const char* app) {
     if (installed) {
         // 线程可能正阻塞在 GetMessage：投递 WM_NULL 把钩子过程叫起来完成 TSF 初始化
         for (int i = 0; i < acc.n; ++i) EnumThreadWindows(acc.tids[i], PostNullProc, 0);
-        Log("pid=%lu app=%s hooked %d new thread(s), total=%d", (unsigned long)pid, app ? app : "?", installed, g_hookCount);
+        char clsA[64] = "-";
+        if (acc.n > 0) WideCharToMultiByte(CP_ACP, 0, acc.cls[0], -1, clsA, 64, nullptr, nullptr);
+        Log("pid=%lu app=%s hooked %d new thread(s), total=%d cls=%s",
+            (unsigned long)pid, app ? app : "?", installed, g_hookCount, clsA);
+        // 单窗口线程的进程（记事本、计算器这类）很可能是 WinUI 3 应用，
+        // 输入线程不在窗口线程上，补挂几个线程兜底。
+        if (acc.n == 1) HookExtraThreads(pid, app);
     }
 }
 
