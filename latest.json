@@ -1,8 +1,8 @@
 {
-  "version": "0.5.13",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.13/TypeStat-0.5.13-win64.zip",
-  "changelog": "修记事本零统计：钩子改为跟随真正的键盘焦点线程（GetGUIThreadInfo），并监听 EVENT_OBJECT_FOCUS，焦点一进编辑区就把该线程挂上；同时枚举子窗口线程（新版记事本的编辑区是子窗口），单进程钩子上限放宽到 8 个。TSF 侧新增兜底：dm 存在但 GetFocus 返回 S_FALSE 时，直接把所有文档管理器的 context 挂上，不再空等。真机四轮（含打开即打字、空闲 10 秒后打字）全部精确计数。",
-  "sha256": "f815cd9c2dfb7b65a76a703a9bc936b39d1fbaff83a1ea9920c50c00f39d69cd",
-  "size": 1873704,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.13"
+  "version": "0.5.14",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.14/TypeStat-0.5.14-win64.zip",
+  "changelog": "修高 DPI 下趋势折线位置错乱：折线用的是 GDI+ 原生 DrawLines/FillEllipse，不经过 Txt/FillRound 内部的 g_scale 换算，200% 缩放时折线只画到图表的一半宽度、X 轴标签却是满宽，看起来就是折线缩在左边。现在折线坐标统一按逻辑坐标保存、绘制时才转物理像素。同时修悬停提示框在高 DPI 下整体上移 30×scale 的问题，以及窄栏下日期标签挤成一团（11-12/11-17 叠成 11-12-17）。新增 TYPESTAT_UI_SCALE 环境变量，可在 100% DPI 机器上复现高 DPI 布局。",
+  "sha256": "4c2caf7e1d33da69ff176e7caf4d22d4e4de8be5872792a00632fb6495edb49c",
+  "size": 1874195,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.14"
 }

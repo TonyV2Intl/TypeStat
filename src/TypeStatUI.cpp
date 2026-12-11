@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.13"
-#define TS_UI_VER_W  L"0.5.13"
+#define TS_UI_VER    "0.5.14"
+#define TS_UI_VER_W  L"0.5.14"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 应用图标 ----------
@@ -2303,6 +2303,11 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
         }
     } else {
         // ---- 折线：点一多柱子就挤成细条，改画连线；最后一点描圆点标数值 ----
+        // 坐标系必须分清楚：Txt / FillRound / StrokeRound 内部会把逻辑坐标
+        // 乘 g_scale 换成物理像素，而 g.DrawLines / FillEllipse 是 GDI+ 原生
+        // 调用、不做任何换算。所以 pts 一律存**逻辑**坐标，只在直接交给 GDI+
+        // 的那一刻乘 S()。否则高 DPI 下折线只会画到图表的 1/scale 处——
+        // 200% 缩放时正好只占左半边，X 轴标签却是满宽，看起来就是"位置错了"。
         std::vector<PointF> pts;
         pts.reserve(n);
         for (size_t i = 0; i < n; ++i) {
@@ -2312,23 +2317,27 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
             pts.push_back(PointF(px, py));
         }
 
+        std::vector<PointF> phys;
+        phys.reserve(pts.size());
+        for (const PointF& p : pts) phys.push_back(PointF(S(p.X), S(p.Y)));
+
         Pen line(g_theme->accent, S(1.8f));
         line.SetStartCap(LineCapRound);
         line.SetEndCap(LineCapRound);
-        g.DrawLines(&line, pts.data(), (INT)pts.size());
+        g.DrawLines(&line, phys.data(), (INT)phys.size());
 
         {
             const PointF& lp = pts.back();
             SolidBrush b(g_theme->accent);
             float rr = S(2.5f);
-            g.FillEllipse(&b, lp.X - rr, lp.Y - rr, rr * 2.f, rr * 2.f);
+            g.FillEllipse(&b, S(lp.X) - rr, S(lp.Y) - rr, rr * 2.f, rr * 2.f);
             // 数值标签钳位在绘图区内，末点贴右缘时不再被裁掉
             float lw = 88.f;
             float lx = lp.X - lw * 0.5f;
             if (lx < x) lx = x;
             if (lx + lw > x + w) lx = x + w - lw;
             Txt(g, Compact(s.days.back().chars).c_str(),
-                RectF(lx, lp.Y - S(20.f), lw, 15.f),
+                RectF(lx, lp.Y - 20.f, lw, 15.f),
                 g_fAxis, g_theme->textSec, AL_CENTER);
         }
 
@@ -2337,15 +2346,21 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
             const PointF& hp = pts[g_hoverDay];
             float ro = S(5.5f), ri = S(3.2f);
             SolidBrush ring(g_theme->accent);
-            g.FillEllipse(&ring, hp.X - ro, hp.Y - ro, ro * 2.f, ro * 2.f);
+            g.FillEllipse(&ring, S(hp.X) - ro, S(hp.Y) - ro, ro * 2.f, ro * 2.f);
             SolidBrush inner(g_theme->card);
-            g.FillEllipse(&inner, hp.X - ri, hp.Y - ri, ri * 2.f, ri * 2.f);
-            hoverPt = hp;
+            g.FillEllipse(&inner, S(hp.X) - ri, S(hp.Y) - ri, ri * 2.f, ri * 2.f);
+            hoverPt = hp;          // 逻辑坐标：tooltip 走 FillRound/Txt，内部会缩放
             hasHover = true;
         }
 
-        // 日期标签抽稀到最多 6 个
-        int labStep = (int)((n + 5) / 6);
+        // 日期标签按**可用宽度**抽稀：每个标签约需 56 逻辑像素。
+        // 原来固定抽成 6 个，窄栏（右栏只有 240 多逻辑像素）下会挤成一团，
+        // 「11-12」和「11-17」直接叠成「11-12-17」。
+        int labMax = (int)(w / 56.f);
+        if (labMax < 2) labMax = 2;
+        if (labMax > (int)n) labMax = (int)n;
+        int labStep = (int)ceil((float)(n - 1) / (float)(labMax - 1));
+        if (labStep < 1) labStep = 1;
         float half = 32.f;
         for (size_t i = 0; i < n; i += (size_t)labStep) {
             float px = x + w * (float)i / (float)(n - 1);
@@ -2373,8 +2388,10 @@ static void DrawTrend(Graphics& g, float x, float y, float w, float h,
         float tx = hoverPt.X - tw * 0.5f;
         if (tx < x) tx = x;
         if (tx + tw > x + w) tx = x + w - tw;
-        float ty = hoverPt.Y - S(30.f);
-        if (ty < top) ty = hoverPt.Y + S(12.f);
+        // hoverPt 是逻辑坐标（折线分支也改成存逻辑了），这里不能再乘 S()，
+        // 否则高 DPI 下 tooltip 会整体上移 30×(scale-1) 像素，跑到图表外面。
+        float ty = hoverPt.Y - 30.f;
+        if (ty < top) ty = hoverPt.Y + 12.f;
         FillRound(g, RectF(tx, ty, tw, thh), 6.f, g_theme->card);
         StrokeRound(g, RectF(tx, ty, tw, thh), 6.f, g_theme->cardBorder, 1.f);
         Txt(g, tip, RectF(tx, ty, tw, thh), g_fAxis, g_theme->textPri, AL_CENTER);
@@ -2454,6 +2471,23 @@ static void Paint(HWND h, HDC hdc) {
     g.Clear(g_theme->bg);
 
     const float pad = 26.f;
+
+    // 诊断开关：TYPESTAT_UI_SCALE=1.5 强制按指定缩放渲染。
+    // 用来在 100% DPI 的机器上复现"高 DPI 下折线只画一半"这类坐标换算问题
+    // （真机 200% 缩放才暴露的 bug，靠改系统 DPI 复现代价太高）。
+    {
+        static float forced = -1.f;
+        if (forced < 0.f) {
+            forced = 0.f;
+            char env[16] = "";
+            if (GetEnvironmentVariableA("TYPESTAT_UI_SCALE", env, sizeof(env)) > 0) {
+                float f = (float)atof(env);
+                if (f >= 0.5f && f <= 4.f) forced = f;
+            }
+        }
+        if (forced > 0.f) g_scale = forced;
+    }
+
     const float vw = (float)W / g_scale;      // 逻辑窗口尺寸
     const float vh = (float)H / g_scale;
 
