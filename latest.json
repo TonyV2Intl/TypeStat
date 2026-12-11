@@ -1,8 +1,8 @@
 {
-  "version": "0.5.12",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.12/TypeStat-0.5.12-win64.zip",
-  "changelog": "记事本零统计的真正原因：初始化时无条件调用 ITfThreadMgr::Activate，如果那一刻焦点还在主窗口、编辑区还没建出文档管理器，TSF 就把线程判定为没有输入目标，此后宿主也不再建文档管理器，GetFocus 永远返回 S_FALSE。本版改成先 EnumDocumentMgrs 只读探测，有文档管理器才激活；没有就完全不激活，每 300ms 再看一次并在按键时就地重试；若激活后仍取不到焦点立即 Deactivate 撤回。init 行新增 dm=0/1 标记。真机验证 11/11、18/18、8/8。",
-  "sha256": "e33c1dce5992f74b341badbd9d91ffbcfe86ac8c03d12f446db63a5b6f3f567b",
-  "size": 1872871,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.12"
+  "version": "0.5.13",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.13/TypeStat-0.5.13-win64.zip",
+  "changelog": "修记事本零统计：钩子改为跟随真正的键盘焦点线程（GetGUIThreadInfo），并监听 EVENT_OBJECT_FOCUS，焦点一进编辑区就把该线程挂上；同时枚举子窗口线程（新版记事本的编辑区是子窗口），单进程钩子上限放宽到 8 个。TSF 侧新增兜底：dm 存在但 GetFocus 返回 S_FALSE 时，直接把所有文档管理器的 context 挂上，不再空等。真机四轮（含打开即打字、空闲 10 秒后打字）全部精确计数。",
+  "sha256": "f815cd9c2dfb7b65a76a703a9bc936b39d1fbaff83a1ea9920c50c00f39d69cd",
+  "size": 1873704,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.13"
 }

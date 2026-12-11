@@ -257,7 +257,7 @@ static bool ExeNameOf(DWORD pid, char* out, size_t cch) {
     return true;
 }
 
-struct TidAcc { DWORD pid; DWORD tids[8]; wchar_t cls[8][64]; int n; };
+struct TidAcc { DWORD pid; DWORD tids[8]; wchar_t cls[8][64]; HWND roots[8]; int n; };
 
 // 只收集"拥有可见顶层窗口"的线程——这是 UI 线程的可靠标志。
 // 必须过滤隐藏窗口：Chrome / Edge 有大量隐藏的消息窗口，把它们的工作线程
@@ -274,13 +274,27 @@ static BOOL CALLBACK CollectTidProc(HWND h, LPARAM lp) {
     if (a->n < 4) {
         a->cls[a->n][0] = 0;
         GetClassNameW(h, a->cls[a->n], 64);
+        a->roots[a->n] = h;
         a->tids[a->n++] = tid;
     }
     return TRUE;
 }
 
-static BOOL CALLBACK PostNullProc(HWND h, LPARAM) {
-    PostMessageW(h, WM_NULL, 0, 0);
+// 子窗口线程：新版记事本的编辑区（RichEditD2DPT）是主窗口的子窗口，
+// 与主窗口不在同一线程。EnumChildWindows 会递归枚举全部后代。
+// 只对"顶层窗口线程很少"的进程调用，浏览器这类多进程多线程应用不进这条路。
+static BOOL CALLBACK CollectChildTidProc(HWND h, LPARAM lp) {
+    TidAcc* a = (TidAcc*)lp;
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(h, &pid);
+    if (pid != a->pid || !tid) return TRUE;
+    for (int i = 0; i < a->n; ++i) if (a->tids[i] == tid) return TRUE;
+    if (a->n < 8) {
+        a->cls[a->n][0] = 0;
+        GetClassNameW(h, a->cls[a->n], 64);
+        a->roots[a->n] = h;
+        a->tids[a->n++] = tid;
+    }
     return TRUE;
 }
 
@@ -304,6 +318,36 @@ static bool AlreadyHooked(DWORD pid, DWORD tid) {
     return false;
 }
 
+// 给单个线程装 WH_GETMESSAGE 钩子。抽出来是因为"该挂哪个线程"有三个来源：
+// 顶层窗口线程、子窗口线程、真正的键盘焦点线程（见 HookFocusThread）。
+// 钩子过程只在该线程真正调用 GetMessage/PeekMessage 时才执行，挂错线程
+// 没有副作用，最坏情况只是多重试一次 TSF 初始化。
+static bool HookThread(DWORD pid, DWORD tid, const char* app, const char* why) {
+    if (!g_enabled || !g_hDll || !pid || !tid) return false;
+    if (AlreadyHooked(pid, tid)) return false;
+    if (HookFailedRecently(pid, tid)) return false;
+    if (g_hookCount >= MAX_HOOKS) { Log("hook table full"); return false; }
+
+    // 单进程上限：浏览器有上百个线程，全挂会拖慢甚至拖崩它。
+    // 8 个足够覆盖"主窗口 + 编辑区 island + 一两个辅助线程"。
+    int mine = 0;
+    for (int i = 0; i < g_hookCount; ++i) if (g_hooks[i].pid == pid) ++mine;
+    if (mine >= 8) return false;
+
+    HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE,
+                                 (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
+                                 g_hDll, tid);
+    if (!hk) {
+        Log("hook tid=%lu app=%s why=%s FAILED err=%lu",
+            (unsigned long)tid, app ? app : "?", why, GetLastError());
+        return false;
+    }
+    g_hooks[g_hookCount++] = { pid, tid, hk };
+    PostThreadMessageW(tid, WM_NULL, 0, 0);   // 叫醒阻塞在 GetMessage 的线程
+    Log("hook tid=%lu app=%s why=%s total=%d", (unsigned long)tid, app ? app : "?", why, g_hookCount);
+    return true;
+}
+
 // WinUI 3 / UWP 的文本输入站点不一定在"拥有可见顶层窗口"的线程上：
 // 真机日志里 notepad.exe 的窗口线程 init ok，但 GetFocus 连续 41 次为空、
 // 一条 WM_KEYDOWN 都没有——输入根本不经过那条线程。这里对只有单个窗口
@@ -317,16 +361,9 @@ static void HookExtraThreads(DWORD pid, const char* app) {
     if (Thread32First(snap, &te)) {
         do {
             if (te.th32OwnerProcessID != pid) continue;
-            DWORD tid = te.th32ThreadID;
-            if (AlreadyHooked(pid, tid) || HookFailedRecently(pid, tid)) continue;
-            if (g_hookCount >= MAX_HOOKS) break;
-            HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE,
-                                         (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
-                                         g_hDll, tid);
-            if (!hk) continue;
-            g_hooks[g_hookCount++] = { pid, tid, hk };
-            PostThreadMessageW(tid, WM_NULL, 0, 0);   // 叫醒阻塞在 GetMessage 的线程
-            if (++extra >= 3) break;
+            if (HookThread(pid, te.th32ThreadID, app, "extra")) {
+                if (++extra >= 3) break;
+            }
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
@@ -334,49 +371,78 @@ static void HookExtraThreads(DWORD pid, const char* app) {
         Log("pid=%lu app=%s hooked %d extra thread(s)", (unsigned long)pid, app ? app : "?", extra);
 }
 
+// 前台窗口的线程**不一定**是打字发生的线程。
+// Windows 11 的新版记事本（Microsoft.WindowsNotepad 11.x，WinUI 3）把编辑区
+// 放在独立的 ContentIsland 线程上，主窗口线程的 TSF 里 dm 是有的，但
+// GetFocus 恒为 S_FALSE——真机日志就是这一行：
+//   init ok app=notepad.exe cls=Notepad dm=1
+//   attach miss app=notepad.exe why=init hr=0x00000001
+//   attach fail ... after 101 tries
+// 而同一台机器上挂在 RichEditD2DPT 线程的实例一次就 attach ok。
+// GetGUIThreadInfo 能问出"这个前台线程此刻真正持有键盘焦点的 HWND"，
+// 那个 HWND 的线程才是输入线程，直接挂它，不用再猜。
+static void HookFocusThread(HWND fg, DWORD pid, const char* app) {
+    if (!fg || !pid) return;
+    DWORD fgTid = GetWindowThreadProcessId(fg, nullptr);
+    if (!fgTid) return;
+
+    GUITHREADINFO gi = {};
+    gi.cbSize = sizeof(gi);
+    if (!GetGUIThreadInfo(fgTid, &gi) || !gi.hwndFocus) return;
+
+    DWORD fpid = 0;
+    DWORD ftid = GetWindowThreadProcessId(gi.hwndFocus, &fpid);
+    if (fpid != pid || !ftid || ftid == fgTid) return;   // 焦点就在窗口线程上，无需补
+
+    char cls[64] = "-";
+    GetClassNameA(gi.hwndFocus, cls, 64);
+    if (HookThread(pid, ftid, app, "focus"))
+        Log("focus hwnd cls=%s tid=%lu (fg tid=%lu) app=%s", cls, (unsigned long)ftid,
+            (unsigned long)fgTid, app ? app : "?");
+}
+
 static void HookPid(DWORD pid, const char* app) {
     if (!g_enabled || !g_hDll) return;
 
-    // 同一进程最多 4 个线程钩子；其余窗口线程共享同一个 UI 消息队列，
-    // 挂多了只会放大崩溃面。
     int mine = 0;
     for (int i = 0; i < g_hookCount; ++i)
         if (g_hooks[i].pid == pid) ++mine;
-    if (mine >= 4) return;
+    if (mine >= 8) return;
 
     TidAcc acc;
     acc.pid = pid; acc.n = 0;
     EnumWindows(CollectTidProc, (LPARAM)&acc);
     if (acc.n == 0) { Log("pid=%lu app=%s 暂无窗口线程，等待下次前台事件", (unsigned long)pid, app ? app : "?"); return; }
 
+    // 顶层窗口线程很少的进程：编辑区很可能是**子窗口**，且和主窗口不在同一线程
+    // （Windows 11 新版记事本正是如此）。把子窗口线程也收进来。
+    // 顶层窗口多的进程（浏览器、IDE）不走这条路，避免挂上几十个线程。
+    int roots = acc.n;
+    if (roots < 3)
+        for (int i = 0; i < roots; ++i)
+            EnumChildWindows(acc.roots[i], CollectChildTidProc, (LPARAM)&acc);
+
     int installed = 0;
-    for (int i = 0; i < acc.n; ++i) {
-        DWORD tid = acc.tids[i];
-        if (AlreadyHooked(pid, tid)) continue;
-        if (HookFailedRecently(pid, tid)) continue;
-        if (g_hookCount >= MAX_HOOKS) { Log("hook table full"); break; }
-        HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE,
-                                     (HOOKPROC)GetProcAddress(g_hDll, "TypeStatHookProc"),
-                                     g_hDll, tid);
-        if (!hk) {
-            Log("hook tid=%lu app=%s FAILED err=%lu (32/64 mismatch or protected process)",
-                (unsigned long)tid, app ? app : "?", GetLastError());
-            continue;
-        }
-        g_hooks[g_hookCount++] = { pid, tid, hk };
-        installed++;
+    for (int i = 0; i < acc.n; ++i)
+        if (HookThread(pid, acc.tids[i], app, "win")) installed++;
+
+    // 真正的键盘焦点线程：WinUI 3 的 ContentIsland 编辑区可能既没有顶层窗口、
+    // 也不在子窗口树里，只有 GetGUIThreadInfo 能问出来。
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD fpid = 0;
+        GetWindowThreadProcessId(fg, &fpid);
+        if (fpid == pid) HookFocusThread(fg, pid, app);
     }
 
     if (installed) {
-        // 线程可能正阻塞在 GetMessage：投递 WM_NULL 把钩子过程叫起来完成 TSF 初始化
-        for (int i = 0; i < acc.n; ++i) EnumThreadWindows(acc.tids[i], PostNullProc, 0);
         char clsA[64] = "-";
         if (acc.n > 0) WideCharToMultiByte(CP_ACP, 0, acc.cls[0], -1, clsA, 64, nullptr, nullptr);
         Log("pid=%lu app=%s hooked %d new thread(s), total=%d cls=%s",
             (unsigned long)pid, app ? app : "?", installed, g_hookCount, clsA);
         // 单窗口线程的进程（记事本、计算器这类）很可能是 WinUI 3 应用，
         // 输入线程不在窗口线程上，补挂几个线程兜底。
-        if (acc.n == 1) HookExtraThreads(pid, app);
+        if (roots == 1) HookExtraThreads(pid, app);
     }
 }
 
@@ -580,18 +646,26 @@ static bool IsShellNoise(const char* app) {
 static void HandleForeground(HWND hwnd) {
     if (!hwnd) return;
 
-    // 300ms 轮询下同一个窗口会被反复看到。窗口没变就不重复 EnumWindows/
-    // 装钩子；800ms 后再试一次，兼顾"应用刚启动窗口还没建出来"的竞态。
-    static HWND lastFg = nullptr;
-    static DWORD lastTick = 0;
-    DWORD now = GetTickCount();
-    if (hwnd == lastFg && now - lastTick < 800) return;
-    lastFg = hwnd;
-    lastTick = now;
-
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid || pid == GetCurrentProcessId()) return;
+
+    // 窗口没变、但**焦点在窗口内部换了线程**（主窗口 → 编辑区 island）时，
+    // 也必须重新处理：这正是新版记事本从"零统计"变成"能统计"的那一步。
+    // 所以去重键是「前台窗口 + 焦点窗口」，不再是窗口一个维度。
+    DWORD fgTid = GetWindowThreadProcessId(hwnd, nullptr);
+    GUITHREADINFO gi = {};
+    gi.cbSize = sizeof(gi);
+    HWND focus = (fgTid && GetGUIThreadInfo(fgTid, &gi)) ? gi.hwndFocus : nullptr;
+
+    static HWND lastFg = nullptr;
+    static HWND lastFocus = nullptr;
+    static DWORD lastTick = 0;
+    DWORD now = GetTickCount();
+    if (hwnd == lastFg && focus == lastFocus && now - lastTick < 800) return;
+    lastFg = hwnd;
+    lastFocus = focus;
+    lastTick = now;
 
     char app[64];
     if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
@@ -608,6 +682,7 @@ static void HandleForeground(HWND hwnd) {
 
     if (ShouldHook(app)) {
         HookPid(pid, app);
+        HookFocusThread(hwnd, pid, app);
         if (g_newApp == NA_AUTO) return;   // 自动模式不打扰
         return;
     }
@@ -926,6 +1001,30 @@ int main(int argc, char** argv) {
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                     [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
                         HandleForeground(hwnd);
+                    }, 0, 0, WINEVENT_OUTOFCONTEXT);
+
+    // 焦点变化：新版记事本（WinUI 3）的编辑区是**后来才建**的独立线程，
+    // 前台窗口事件比它早，靠前台事件只能踩空。EVENT_OBJECT_FOCUS 在焦点
+    // 真正落到编辑控件的那一刻通知，这时把它的线程挂上，一次就中。
+    SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
+                    [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
+                        if (!hwnd) return;
+                        if (idObject != OBJID_CLIENT && idObject != OBJID_WINDOW) return;
+                        DWORD pid = 0, tid = GetWindowThreadProcessId(hwnd, &pid);
+                        if (!pid || !tid || pid == GetCurrentProcessId()) return;
+                        // 只关心当前前台应用：开始菜单、任务栏、通知中心的焦点
+                        // 变化极其频繁，没必要为它们反复 OpenProcess。
+                        HWND fg = GetForegroundWindow();
+                        if (fg) {
+                            DWORD fpid = 0;
+                            GetWindowThreadProcessId(fg, &fpid);
+                            if (fpid != pid) return;
+                        }
+                        char app[64];
+                        if (!ExeNameOf(pid, app, sizeof(app)) || !*app) return;
+                        if (_strnicmp(app, "typestat", 8) == 0) return;
+                        if (!ShouldHook(app)) return;
+                        HookThread(pid, tid, app, "focus-ev");
                     }, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     StartServer();

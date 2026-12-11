@@ -621,6 +621,33 @@ static void AttachCtx(ThreadState* ts, ITfContext* ctx) {
              g_app, (void*)ctx, (unsigned long)cookie, idx);
 }
 
+// 真机日志里另一种失败形态：dm 明明存在，GetFocus 却返回 S_FALSE
+// （"有文档管理器，但没有一个是焦点"）。WinUI 3 的编辑区会先建 dm、
+// 稍后才 SetFocus，中间的空窗期很长，光等 GetFocus 会一直踩空。
+// 直接把每个 dm 的 top context 都挂上：ITfTextEditSink 在非焦点 dm 上同样
+// 有效，一旦它被 SetFocus，编辑事件立刻进来，不用再等下一轮定时器。
+static int AttachAllDocMgrs(ThreadState* ts) {
+    if (!ts || !ts->tm || ts->stopDone) return 0;
+    IEnumTfDocumentMgrs* e = nullptr;
+    if (FAILED(ts->tm->EnumDocumentMgrs(&e)) || !e) return 0;
+    ITfDocumentMgr* dm = nullptr;
+    ULONG got = 0;
+    int n = 0;
+    while (e->Next(1, &dm, &got) == S_OK && got == 1 && dm) {
+        ITfContext* c = nullptr;
+        if (SUCCEEDED(dm->GetTop(&c)) && c) {
+            AttachCtx(ts, c);
+            c->Release();
+            ++n;
+        }
+        dm->Release();
+        dm = nullptr;
+        got = 0;
+    }
+    e->Release();
+    return n;
+}
+
 // 焦点 sink 只在"我们确实占着这个 TSF 会话"时注册，避免在未激活的
 // 线程管理器上留下回调（那种状态下回调也不会来，纯属浪费）。
 static void AdviseFocusSink(ThreadState* ts) {
@@ -663,11 +690,18 @@ static bool TryAttachNow(ThreadState* ts, const char* why) {
     ITfDocumentMgr* dm = nullptr;
     HRESULT hr = ts->tm->GetFocus(&dm);
     if (FAILED(hr) || !dm) {
+        // 有 dm 但没焦点：把现有 dm 全挂上，等它被 SetFocus（见 AttachAllDocMgrs）。
+        int nDm = AttachAllDocMgrs(ts);
+        if (CtxAttached(ts)) {
+            DiagOnce(&g_diagAttachOk, "attach ok app=%s via=dm-enum n=%d why=%s",
+                     g_app, nDm, why);
+            return true;
+        }
         // 只有"这次是我们激活的"才撤回；应用自己已经激活（S_FALSE）时
         // 撤回会把它的 TSF 会话一起打断。
         if (hrAct == S_OK) { ts->tm->Deactivate(); ts->activated = false; }
-        DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s hr=0x%08X cls=%s",
-                 g_app, why, (unsigned)hr, FocusCls());
+        DiagOnce(&g_diagAttachMiss, "attach miss app=%s why=%s hr=0x%08X dmN=%d cls=%s",
+                 g_app, why, (unsigned)hr, nDm, FocusCls());
         return false;
     }
     ITfContext* c = nullptr;
