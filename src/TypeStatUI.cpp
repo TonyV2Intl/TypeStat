@@ -35,8 +35,8 @@
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.14"
-#define TS_UI_VER_W  L"0.5.14"
+#define TS_UI_VER    "0.5.15"
+#define TS_UI_VER_W  L"0.5.15"
 static const wchar_t* kClass = L"TypeStatUIWnd";
 
 // ---------- 应用图标 ----------

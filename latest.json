@@ -1,8 +1,8 @@
 {
-  "version": "0.5.14",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.14/TypeStat-0.5.14-win64.zip",
-  "changelog": "修高 DPI 下趋势折线位置错乱：折线用的是 GDI+ 原生 DrawLines/FillEllipse，不经过 Txt/FillRound 内部的 g_scale 换算，200% 缩放时折线只画到图表的一半宽度、X 轴标签却是满宽，看起来就是折线缩在左边。现在折线坐标统一按逻辑坐标保存、绘制时才转物理像素。同时修悬停提示框在高 DPI 下整体上移 30×scale 的问题，以及窄栏下日期标签挤成一团（11-12/11-17 叠成 11-12-17）。新增 TYPESTAT_UI_SCALE 环境变量，可在 100% DPI 机器上复现高 DPI 布局。",
-  "sha256": "4c2caf7e1d33da69ff176e7caf4d22d4e4de8be5872792a00632fb6495edb49c",
-  "size": 1874195,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.14"
+  "version": "0.5.15",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.15/TypeStat-0.5.15-win64.zip",
+  "changelog": "修打开应用后头几个字符偶尔少计：消息通道原来有个看门狗，只要 TSF 报过一次字符就把消息通道压 30 秒，导致两条通道的时间窗错开——第一个字符落在 TSF context 建立之前，消息通道收到它的 WM_CHAR，后两个由 TSF 计到，合计永远少一个。现在取消这道拦截，所有字符一律进 200ms 待确认队列，到点按 TSF 实际计到的字符数差额补足（flush#1 日志可看 n / tsf 两个数）。真机验证：记事本逐字输入 10/10、连续输入 15/15，Edge 文本框 10/10 且无重复计数。",
+  "sha256": "6df92297f21da7cdec22bc266caccf3830f302c57a798a79e08e4ae85431b192",
+  "size": 1874285,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.15"
 }

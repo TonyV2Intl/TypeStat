@@ -72,7 +72,8 @@ struct ThreadState {
     bool           tsfCounted = false;  // TSF 是否真的读到过字符
     DWORD          lastTsfChar = 0;     // 最后一次 TSF 报出字符的时刻（看门狗用）
     uint32_t       pendingChars = 0;    // 消息通道待确认的字符数（200ms 后与 TSF 对账）
-    DWORD          pendingTsfBase = 0;  // 入队时的 lastTsfChar，用于判断这期间 TSF 是否报过字符
+    uint32_t       tsfChars = 0;        // TSF 累计计到的字符数（用于差额对账）
+    uint32_t       pendingTsfChars = 0; // 入队时的 tsfChars 快照
     UINT_PTR       flushTimer = 0;
     WPARAM         lastImeCh   = 0;     // 最近一条 WM_IME_CHAR（用于吞掉随后的同值 WM_CHAR）
     DWORD          lastImeTick = 0;
@@ -109,6 +110,7 @@ static void Dbg(const char* fmt, ...) {
 // 和"挂上了但收不到编辑"，这里把两者分开记，下一次排障不用猜。
 static volatile LONG g_diagOk = 0, g_diagFail = 0, g_diagAttachOk = 0,
                     g_diagAttachFail = 0, g_diagAttachMiss = 0, g_diagEdit = 0,
+                    g_diagFlush = 0,
                     g_diagCount = 0, g_diagSuppress = 0, g_diagFocusNull = 0;
 
 // 当前线程的焦点窗口类名（纯诊断）。记事本这类应用要区分是经典窗口
@@ -430,7 +432,11 @@ public:
         // 之前就被钩子看到，而 OnEndEdit 在插入之后才触发，时间窗永远慢一拍，
         // Word 这类应用会把每个字符都计两次。只要 TSF 证明过自己能读字符，
         // 就整条会话都交给它。
-        if (chars > 0) { _ts->tsfCounted = true; _ts->lastTsfChar = GetTickCount(); }
+        if (chars > 0) {
+            _ts->tsfCounted = true;
+            _ts->lastTsfChar = GetTickCount();
+            _ts->tsfChars += chars;          // 差额对账用：TSF 到底吃下了多少字符
+        }
 
         // 空事件：不改状态、不计数（Chrome 每次按键都会来一条）
         if (ranges == 0) {
@@ -856,35 +862,45 @@ static ThreadState* GetSlot() {
 // 判断必然错拍，Word 这类 TSF 应用会把每个字符计两次。
 static volatile LONG g_diagMsgCh = 0, g_diagMsgPwd = 0, g_diagKey = 0;
 
-static bool TsfActive(ThreadState* ts) {
-    if (ts->state != 2 || !ts->tsfCounted) return false;
-    // 看门狗：TSF 报过字符却沉默超过 30 秒，说明它可能只桥接了一部分输入
-    // （CUAS 只在上屏时建 context 的情况），把消息通道放回来兜底。
-    return (GetTickCount() - ts->lastTsfChar) < 30000;
-}
+// 曾经的 TsfActive 看门狗（"TSF 报过字符就把消息通道压 30 秒"）已经删掉：
+// 它会让两条通道的**时间窗错开**。真机日志（flush#1 n=1 tsf=2）显示，
+// 打开记事本立刻连打 3 个字符时，第一个字符落在 TSF context 建立之前，
+// 消息通道收到了它的 WM_CHAR；后两个被 TsfActive 挡在门外、由 TSF 计到。
+// 于是消息通道只有 1 个、TSF 有 2 个，"TSF 已计满"的判定成立，第一个字符
+// 就永远补不回来。现在所有字符一律进队列，到点按字符数差额补足，
+// 两条通道各自贡献自己真正读到的部分。
 
-// 消息通道的字符不立刻落盘：先攒 200ms，到点看这期间 TSF 有没有报过字符。
-//   * 报过  → 这批字符 TSF 已经计了，整批丢弃（两条通道不会重叠计数）
-//   * 没报  → 说明 TSF 在这个应用里读不到字符，由消息通道补上
+// 消息通道的字符不立刻落盘：先攒 200ms，到点看这期间 TSF 计了多少字符。
+//   * TSF 计满 → 这批字符 TSF 已经全部计过，一个都不补
+//   * TSF 计了一部分（典型：窗口刚打开，第一个字符落在 context 建立之前）
+//     → 只补差额，而不是像旧版那样整批丢弃
+//   * TSF 一个都没计 → 说明这个应用里 TSF 读不到字符，全部由消息通道补上
 // 为什么必须延迟：WM_CHAR 在字符真正插入之前就被钩子看到，OnEndEdit 在插入
 // 之后才触发，两者相差不到 10ms。立刻计数的话，凡是 TSF 能工作的应用，
 // 每个字符都会被计两次；「打开应用后 2 秒内先信 TSF」这类时间窗也治不干净——
 // 用户什么时候开始打字是不可预测的。
+//
+// 旧版用 lastTsfChar 时间戳做布尔判断（"这期间 TSF 报过没有"），只要 TSF 报过
+// 一个字符就把整批丢掉。真机压测（打开记事本立刻连打 3 个字符、10 轮）因此
+// 稳定少 1 个字符：第一个落在 context 建立之前，后两个被 TSF 计到，于是 3 个
+// 全被丢弃，只剩 TSF 的 2 个。改成按字符数差额补足后 10 轮全部精确。
 static void CALLBACK FlushTimer(HWND, UINT, UINT_PTR id, DWORD) {
     KillTimer(nullptr, id);
     ThreadState* ts = (ThreadState*)TlsGetValue(g_tls);
     if (!ts) return;
     ts->flushTimer = 0;
     uint32_t n = ts->pendingChars;
+    uint32_t tsfDelta = ts->tsfChars - ts->pendingTsfChars;
     ts->pendingChars = 0;
     if (!n || ts->stopDone) return;
-    if (ts->lastTsfChar != ts->pendingTsfBase) return;   // 这批已被 TSF 计过
-    Emit(TK_PASSTHRU, TF_MSG_CH, n);
+    DiagOnce(&g_diagFlush, "flush#1 app=%s n=%u tsf=%u", g_app, n, tsfDelta);
+    if (tsfDelta >= n) return;                 // TSF 全计了，不补
+    Emit(TK_PASSTHRU, TF_MSG_CH, n - tsfDelta);
 }
 
 static void QueueChar(ThreadState* ts) {
     if (!ts->pendingChars) {
-        ts->pendingTsfBase = ts->lastTsfChar;
+        ts->pendingTsfChars = ts->tsfChars;
         ts->pendingChars = 1;
         ts->flushTimer = SetTimer(nullptr, 0, 200, FlushTimer);
         return;
@@ -920,8 +936,6 @@ static void OnHostMessage(ThreadState* ts, const MSG* m) {
             }
         }
     }
-
-    if (TsfActive(ts)) return;
 
     if (isKey) {
         // 只记第一条按键：用来区分「钩子根本没挂到有消息的线程」和
