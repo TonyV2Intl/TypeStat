@@ -1,0 +1,566 @@
+{
+  "data": [
+    {
+      "id": "page-first-run-light",
+      "title": "首次启动",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/first-run-light.html",
+        "interactions": [
+          {
+            "domId": "btn-start",
+            "targetPageId": "page-overview-light",
+            "transitionLabel": "开始统计"
+          },
+          {
+            "domId": "btn-first-privacy",
+            "targetPageId": "page-privacy-light",
+            "hideEdge": true,
+            "transitionLabel": "先看隐私说明"
+          },
+          {
+            "domId": "btn-first-sac",
+            "targetPageId": "page-states-system-light",
+            "hideEdge": true,
+            "transitionLabel": "查看 SAC 说明"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-overview-light",
+      "title": "概览 · 浅色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/overview-light.html",
+        "interactions": [
+          {
+            "domId": "btn-pause",
+            "targetPageId": "page-overview-paused-light",
+            "transitionLabel": "暂停统计"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-light",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-light",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          },
+          {
+            "domId": "link-all-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "查看全部应用"
+          },
+          {
+            "domId": "row-app-chrome",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "查看 Chrome 明细"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-overview-paused-light",
+      "title": "概览 · 已暂停",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/overview-paused-light.html",
+        "interactions": [
+          {
+            "domId": "btn-resume",
+            "targetPageId": "page-overview-light",
+            "transitionLabel": "恢复统计"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-light",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-light",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          },
+          {
+            "domId": "link-all-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "查看全部应用"
+          },
+          {
+            "domId": "row-app-chrome",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "查看 Chrome 明细"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-apps-light",
+      "title": "应用明细 · 浅色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/apps-light.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-light",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-light",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-light",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-settings-light",
+      "title": "设置 · 浅色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/settings-light.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-light",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-light",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "btn-clear-data",
+            "targetPageId": "page-states-data-light",
+            "hideEdge": true,
+            "transitionLabel": "清空数据确认"
+          },
+          {
+            "domId": "link-sac-info",
+            "targetPageId": "page-states-system-light",
+            "hideEdge": true,
+            "transitionLabel": "SAC 说明"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-privacy-light",
+      "title": "隐私说明 · 浅色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/privacy-light.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-light",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-light",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-light",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 0
+      }
+    },
+    {
+      "id": "page-tray-light",
+      "title": "托盘与通知",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/tray-light.html",
+        "interactions": [
+          {
+            "domId": "tray-open-stats",
+            "targetPageId": "page-overview-light",
+            "hideEdge": true,
+            "transitionLabel": "查看统计"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 1
+      }
+    },
+    {
+      "id": "page-states-data-light",
+      "title": "数据状态",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/states-data-light.html",
+        "interactions": [
+          {
+            "domId": "btn-empty-settings",
+            "targetPageId": "page-settings-light",
+            "hideEdge": true,
+            "transitionLabel": "打开白名单设置"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 1
+      }
+    },
+    {
+      "id": "page-states-system-light",
+      "title": "系统状态",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/states-system-light.html",
+        "interactions": []
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 1
+      }
+    },
+    {
+      "id": "page-overview-dark",
+      "title": "概览 · 深色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/overview-dark.html",
+        "interactions": [
+          {
+            "domId": "btn-pause",
+            "targetPageId": "page-overview-paused-dark",
+            "transitionLabel": "暂停统计"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-dark",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-dark",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          },
+          {
+            "domId": "link-all-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "查看全部应用"
+          },
+          {
+            "domId": "row-app-chrome",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "查看 Chrome 明细"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 2
+      }
+    },
+    {
+      "id": "page-overview-paused-dark",
+      "title": "概览 · 已暂停（深色）",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/overview-paused-dark.html",
+        "interactions": [
+          {
+            "domId": "btn-resume",
+            "targetPageId": "page-overview-dark",
+            "transitionLabel": "恢复统计"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-dark",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-dark",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          },
+          {
+            "domId": "link-all-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "查看全部应用"
+          },
+          {
+            "domId": "row-app-chrome",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "查看 Chrome 明细"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 2
+      }
+    },
+    {
+      "id": "page-apps-dark",
+      "title": "应用明细 · 深色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/apps-dark.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-dark",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-dark",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-dark",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 2
+      }
+    },
+    {
+      "id": "page-settings-dark",
+      "title": "设置 · 深色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/settings-dark.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-dark",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-privacy",
+            "targetPageId": "page-privacy-dark",
+            "hideEdge": true,
+            "transitionLabel": "隐私"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 2
+      }
+    },
+    {
+      "id": "page-privacy-dark",
+      "title": "隐私说明 · 深色",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/privacy-dark.html",
+        "interactions": [
+          {
+            "domId": "nav-overview",
+            "targetPageId": "page-overview-dark",
+            "hideEdge": true,
+            "transitionLabel": "概览"
+          },
+          {
+            "domId": "nav-apps",
+            "targetPageId": "page-apps-dark",
+            "hideEdge": true,
+            "transitionLabel": "应用"
+          },
+          {
+            "domId": "nav-settings",
+            "targetPageId": "page-settings-dark",
+            "hideEdge": true,
+            "transitionLabel": "设置"
+          }
+        ]
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 2
+      }
+    },
+    {
+      "id": "page-design-notes",
+      "title": "设计说明",
+      "type": "page",
+      "version": 1,
+      "createdAt": 1797862027000,
+      "devMetadata": {
+        "htmlSrc": "pages/design-notes.html",
+        "interactions": []
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0,
+        "group": 3
+      }
+    },
+    {
+      "id": "image-001",
+      "title": "TypeStat 应用图标",
+      "type": "image",
+      "version": 1,
+      "createdAt": 1797862408157,
+      "devMetadata": {
+        "imageSrc": "assets/typestat-app-icon.png"
+      },
+      "canvasData": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  ],
+  "config": {
+    "autoLayout": true,
+    "deviceType": "desktop",
+    "projectName": "TypeStat 界面重设计",
+    "designLibrary": null
+  }
+}
