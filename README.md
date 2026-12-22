@@ -2,7 +2,8 @@
 
 > 一个只统计「打了多少字」的 Windows 小工具。不记录输入内容，只记数字。
 >
-> 当前版本 **v0.5.11（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
+> 当前版本 **v0.6.0（内测，未签名）**。SAC 强制模式会拦截，安装前请先看[未签名与 SAC](#未签名与-sac)。
+> 本版更新见 [`docs/release-notes-v0.6.0.md`](docs/release-notes-v0.6.0.md)。
 
 采集走 TSF（Text Services Framework），在输入法把文字送进编辑框的那一刻记一个字符数。
 事件按 40 字节定长追加到本地文件，由单独的聚合进程入库（SQLite），界面只读本机 HTTP 接口。
@@ -23,7 +24,7 @@
 | 自动更新 | 设置页「网络设置」可选镜像源（默认 gh-proxy）；清单多通道取最高版本，安装包校验 SHA-256 后由独立 updater 原子替换并重启 |
 | 部署 | 静默安装、自检、卸载脚本，支持开机自启（普通权限或计划任务） |
 
-界面为原生 Win32 + GDI+ 绘制，已适配 Per-Monitor V2 高 DPI。
+界面为原生 Win32 + Direct2D / DirectWrite 自绘（`--gdi` 可回退旧 GDI+ 路径），已适配 Per-Monitor V2 高 DPI。
 
 ---
 
@@ -124,7 +125,7 @@ GitHub Releases 手动下载；任何失败都可以重试。
 
 ### 发布新版本时
 
-1. 改 `TS_SERVER_VER` / `TS_UI_VER` / `TS_UPD_VER`，构建并用 `deploy/package.sh` 出包；
+1. 统一修改 `TS_SERVER_VER` / `TS_UI_VER` / `TS_UPD_VER` / `TS_LOADER_VER` / `TS_CORE_VER`，构建并用 `deploy/package.sh` 出包；
 2. 在 GitHub 创建 Release，上传 `TypeStat-<ver>-win64.zip`；
 3. 用 `sha256sum` 和文件大小更新根目录 `latest.json`（`version` 必须是新版本号）；
 4. 推送 `main`。jsDelivr 最长缓存 12 小时，急的话可以在 jsDelivr 控制台 purge，或等 GitHub raw 回落生效；
@@ -136,7 +137,7 @@ GitHub Releases 手动下载；任何失败都可以重试。
 
 ## 安装
 
-从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.5.11-win64.zip`，解压后执行：
+从 [Releases](https://github.com/TonyV2Intl/TypeStat/releases) 下载 `TypeStat-0.6.0-win64.zip`，解压后执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -AutoStart

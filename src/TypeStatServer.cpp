@@ -21,6 +21,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <sddl.h>
 #include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +30,10 @@
 #include <string>
 #include <vector>
 #include "common.h"
+#include "pipe_proto.h"
 #include "sqlite3.h"
 
-#define TS_SERVER_VER "0.5.15"
+#define TS_SERVER_VER "0.6.0"
 #define TS_RETENTION_DAYS 365
 
 // ---------- 全局 ----------
@@ -46,6 +48,12 @@ static char     g_token[33] = {0};
 static DWORD    g_startTick = 0;
 static char     g_lastIngest[32] = "-";
 static int      g_lastAdded = 0;
+
+// 命名管道实时通知（第 3 轮）：定义在下方，IngestOnce/SetPaused 调用
+static void PipeKick(bool stateChange);
+static void PipeKickAdded(int added);
+static void PipeStart();
+static void PipeStop();
 
 // ---------- 日志 ----------
 static void Log(const char* fmt, ...) {
@@ -316,10 +324,198 @@ static int IngestOnce() {
     long long newOff = off + (long long)cnt * (long long)sizeof(TsEvent);
     MetaSetInt("ingest_offset", newOff);
     g_lastAdded = added;
+    if (added > 0) PipeKickAdded(added);
 
     SYSTEMTIME st2; GetLocalTime(&st2);
     sprintf_s(g_lastIngest, "%02d:%02d:%02d", st2.wHour, st2.wMinute, st2.wSecond);
     return added;
+}
+
+// ---------- 命名管道实时通知（第 3 轮） ----------
+// 服务端：只发不收；每个连接一条消息 = 一行 JSON（仅序号/计数，无内容）。
+// 入库 added>0 或暂停/设置变更时 PipeKick；通知线程做 250ms 合并后广播。
+static CRITICAL_SECTION        g_pipeCs;
+static bool                    g_pipeCsInit = false;
+static HANDLE                  g_pipeKick = nullptr;      // auto-reset
+static HANDLE                  g_pipeStop = nullptr;      // manual-reset
+static HANDLE                  g_pipeListenThread = nullptr;
+static HANDLE                  g_pipeNotifyThread = nullptr;
+static PSECURITY_DESCRIPTOR    g_pipeSd = nullptr;
+static std::vector<HANDLE>     g_pipeClients;
+static volatile LONG           g_pipePending = 0;
+static volatile LONG           g_pipeSeq = 0;
+static volatile LONG           g_pipeAdded = 0;
+static volatile LONG           g_pipeStateEv = 0;
+
+// 统计服务端唯一入库触发点：只记录“本轮新增条数”，不含任何内容
+static void PipeKickAdded(int added) {
+    InterlockedExchange(&g_pipeAdded, added);
+    PipeKick(false);
+}
+
+static void PipeKick(bool stateChange) {
+    if (!g_pipeKick) return;
+    if (stateChange) InterlockedExchange(&g_pipeStateEv, 1);
+    InterlockedExchange(&g_pipePending, 1);
+    SetEvent(g_pipeKick);
+}
+
+static void PipeBroadcast() {
+    if (!g_pipeCsInit) return;
+    LONG seq = InterlockedIncrement(&g_pipeSeq);
+    LONG added = InterlockedExchange(&g_pipeAdded, 0);
+    bool state = InterlockedExchange(&g_pipeStateEv, 0) != 0;
+    char msg[192];
+    int n = sprintf_s(msg, sizeof(msg),
+        "{\"v\":%d,\"ev\":\"%s\",\"seq\":%ld,\"added\":%ld,\"tick\":%lu}\n",
+        TS_LIVE_PIPE_VER, state ? "state" : "stats", seq, added,
+        (unsigned long)GetTickCount());
+    if (n <= 0) return;
+
+    EnterCriticalSection(&g_pipeCs);
+    for (size_t i = 0; i < g_pipeClients.size();) {
+        DWORD wr = 0;
+        BOOL ok = WriteFile(g_pipeClients[i], msg, (DWORD)n, &wr, nullptr);
+        if (!ok || wr != (DWORD)n) {
+            CloseHandle(g_pipeClients[i]);
+            g_pipeClients.erase(g_pipeClients.begin() + (ptrdiff_t)i);
+            Log("pipe client dropped (%lu left)", (unsigned long)g_pipeClients.size());
+        } else {
+            ++i;
+        }
+    }
+    LeaveCriticalSection(&g_pipeCs);
+}
+
+static DWORD WINAPI PipeNotifyProc(LPVOID) {
+    for (;;) {
+        HANDLE hs[2] = { g_pipeKick, g_pipeStop };
+        DWORD w = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+        if (w != WAIT_OBJECT_0) break;
+        Sleep(TS_LIVE_COALESCE_MS);              // 200–500ms 合并窗口
+        ResetEvent(g_pipeKick);
+        if (!InterlockedExchange(&g_pipePending, 0)) continue;
+        PipeBroadcast();
+    }
+    return 0;
+}
+
+static DWORD WINAPI PipeListenProc(LPVOID) {
+    while (WaitForSingleObject(g_pipeStop, 0) != WAIT_OBJECT_0) {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = g_pipeSd;
+        sa.bInheritHandle = FALSE;
+        // 已断开的 UI 只有在写失败时才能被发现；旧连接会先留在列表里等待清理。
+        // 因此 OS 实例数不能卡在 8（否则第 9 个 UI 启动时 CreateNamedPipe 会因
+        // ERROR_PIPE_BUSY 失败并持续回退轮询）；连接列表仍由下方上限 8 控住，
+        // 超出时关闭最旧句柄，监听实例数与句柄占用保持有界。
+        HANDLE p = CreateNamedPipeW(TS_LIVE_PIPE_NAME, PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, &sa);
+        if (p == INVALID_HANDLE_VALUE) {
+            Log("pipe create failed err=%lu", GetLastError());
+            if (WaitForSingleObject(g_pipeStop, 1000) == WAIT_OBJECT_0) break;
+            continue;
+        }
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) { CloseHandle(p); WaitForSingleObject(g_pipeStop, 500); continue; }
+        BOOL ok = ConnectNamedPipe(p, &ov);
+        DWORD err = GetLastError();
+        bool connected = false, stopped = false;
+        if (ok || err == ERROR_PIPE_CONNECTED) {
+            connected = true;
+        } else if (err == ERROR_IO_PENDING) {
+            HANDLE hs[2] = { ov.hEvent, g_pipeStop };
+            DWORD w = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0) {
+                DWORD got = 0;
+                if (GetOverlappedResult(p, &ov, &got, FALSE)) connected = true;
+            } else {
+                CancelIoEx(p, &ov);
+                GetOverlappedResult(p, &ov, nullptr, TRUE);
+                stopped = true;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (stopped) { CloseHandle(p); break; }
+        if (!connected) {
+            CloseHandle(p);
+            WaitForSingleObject(g_pipeStop, 200);
+            continue;
+        }
+        EnterCriticalSection(&g_pipeCs);
+        if (g_pipeClients.size() >= 8) {
+            CloseHandle(g_pipeClients.front());
+            g_pipeClients.erase(g_pipeClients.begin());
+        }
+        g_pipeClients.push_back(p);
+        size_t nClients = g_pipeClients.size();
+        LeaveCriticalSection(&g_pipeCs);
+        Log("pipe client connected (%lu)", (unsigned long)nClients);
+    }
+    return 0;
+}
+
+static bool BuildPipeSd() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    DWORD len = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
+    std::vector<unsigned char> buf(len);
+    bool ok = len > 0 &&
+              GetTokenInformation(tok, TokenUser, buf.data(), len, &len) != 0;
+    CloseHandle(tok);
+    if (!ok) return false;
+    TOKEN_USER* tu = (TOKEN_USER*)buf.data();
+    LPWSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr)) return false;
+    wchar_t sddl[256];
+    swprintf_s(sddl, 256, L"D:P(A;;GA;;;%s)(A;;GA;;;SY)", sidStr);
+    LocalFree(sidStr);
+    return ConvertStringSecurityDescriptorToSecurityDescriptorW(
+               sddl, SDDL_REVISION_1, &g_pipeSd, nullptr) != 0 && g_pipeSd;
+}
+
+static void PipeStart() {
+    if (!g_pipeCsInit) {
+        InitializeCriticalSection(&g_pipeCs);
+        g_pipeCsInit = true;
+    }
+    g_pipeKick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_pipeStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_pipeKick || !g_pipeStop) {
+        Log("pipe init failed (events)");
+        return;
+    }
+    if (!BuildPipeSd()) {
+        // 不能降级为 Everyone 打开：拿不到当前用户 SID 就不开管道，UI 走轮询
+        Log("pipe init failed (security descriptor)");
+        CloseHandle(g_pipeKick); g_pipeKick = nullptr;
+        CloseHandle(g_pipeStop); g_pipeStop = nullptr;
+        return;
+    }
+    g_pipeListenThread = CreateThread(nullptr, 0, PipeListenProc, nullptr, 0, nullptr);
+    g_pipeNotifyThread = CreateThread(nullptr, 0, PipeNotifyProc, nullptr, 0, nullptr);
+    Log("pipe listening name=TypeStatUI (current user only, no remote)");
+}
+
+static void PipeStop() {
+    if (g_pipeStop) SetEvent(g_pipeStop);
+    if (g_pipeKick) SetEvent(g_pipeKick);
+    if (g_pipeNotifyThread) { WaitForSingleObject(g_pipeNotifyThread, 1500); CloseHandle(g_pipeNotifyThread); g_pipeNotifyThread = nullptr; }
+    if (g_pipeListenThread) { WaitForSingleObject(g_pipeListenThread, 1500); CloseHandle(g_pipeListenThread); g_pipeListenThread = nullptr; }
+    if (g_pipeCsInit) {
+        EnterCriticalSection(&g_pipeCs);
+        for (HANDLE c : g_pipeClients) if (c) CloseHandle(c);
+        g_pipeClients.clear();
+        LeaveCriticalSection(&g_pipeCs);
+    }
+    if (g_pipeKick) { CloseHandle(g_pipeKick); g_pipeKick = nullptr; }
+    if (g_pipeStop) { CloseHandle(g_pipeStop); g_pipeStop = nullptr; }
+    if (g_pipeSd) { LocalFree(g_pipeSd); g_pipeSd = nullptr; }
+    if (g_pipeCsInit) { DeleteCriticalSection(&g_pipeCs); g_pipeCsInit = false; }
 }
 
 // ---------- 查询 ----------
@@ -607,6 +803,7 @@ static void SetPaused(bool on) {
     SharedAttach();
     if (g_sh) g_sh->paused = on ? 1 : 0;
     Log("paused=%d", (int)on);
+    PipeKick(true);                 // 暂停/恢复也实时通知 UI（走管道或回退轮询）
 }
 
 // 读 [whitelist] 段；文件不存在时返回默认名单（与加载器保持一致）
@@ -954,6 +1151,7 @@ static void ResetAll() {
     sqlite3_exec(g_db, "DELETE FROM buckets;", nullptr, nullptr, nullptr);
     MetaSetInt("ingest_offset", 0);
     TruncateEvents();
+    PipeKick(true);
 }
 
 static void HandleClient(SOCKET c) {
@@ -1320,6 +1518,7 @@ static int RunServer(int fixedPort) {
     MakeToken();
     WriteServerJson(port);
     g_startTick = GetTickCount();
+    PipeStart();                    // 管道服务端先就绪，再触发首轮入库通知
     IngestOnce();
 
     Log("listening 127.0.0.1:%d pid=%lu parent=%lu", port,
@@ -1359,6 +1558,7 @@ static int RunServer(int fixedPort) {
         }
     }
 
+    PipeStop();
     RemoveServerJson();
     if (g_db) { sqlite3_close(g_db); g_db = nullptr; }
     if (g_listen != INVALID_SOCKET) { closesocket(g_listen); g_listen = INVALID_SOCKET; }

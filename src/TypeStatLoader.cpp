@@ -19,11 +19,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "common.h"
+#include "json_min.h"
+
+#define TS_LOADER_VER "0.6.0"
 
 #define WM_TRAY       (WM_APP + 1)
 #define TIMER_POLL    1
@@ -48,7 +52,7 @@ static TsShared* g_shared = nullptr;
 static bool    g_enabled = true;
 static char    g_curApp[64] = {0};          // 当前前台应用（已小写）
 static char    g_lastUnknown[64] = {0};      // 最后一个未启用应用（点托盘时前台会变成 shell）
-static char    g_prompted[16][64];          // 已提示过的应用，避免刷屏
+static char    g_prompted[32][64];          // 已提示过的应用，避免刷屏（每应用每次运行一次）
 static int     g_promptedN = 0;
 static char    g_wl[MAX_WL][64];
 static int     g_wlN = 0;
@@ -63,6 +67,8 @@ static NewAppMode g_newApp = NA_NOTIFY;
 static bool    g_trayOk = false;
 static UINT    g_taskbarMsg = 0;
 static wchar_t g_trayTip[128] = L"TypeStat 输入统计";
+static wchar_t g_lastSentTip[128] = {0};
+static char    g_balloonApp[64] = {0};      // 当前提醒气泡对应的应用（点击气泡时使用）
 static void TraySetTip();
 static PROCESS_INFORMATION g_srv = {};   // 聚合服务子进程（父进程退出即自退）
 
@@ -196,18 +202,6 @@ static bool IsWhitelisted(const char* exe) {
 // 是否应挂钩该进程：自动模式全收，其余模式只看名单
 static bool ShouldHook(const char* exe) {
     return g_newApp == NA_AUTO || IsWhitelisted(exe);
-}
-
-static void AddWhitelist(const char* exe) {
-    if (!exe || !*exe || IsWhitelisted(exe)) return;
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dir, TS_CONFIG_NAME);
-    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    char line[96]; int n = sprintf_s(line, "%s\r\n", exe);
-    DWORD w = 0; WriteFile(h, line, (DWORD)n, &w, nullptr); CloseHandle(h);
-    if (g_wlN < MAX_WL) { strncpy_s(g_wl[g_wlN], sizeof(g_wl[0]), exe, sizeof(g_wl[0]) - 1); g_wlN++; }
-    Log("whitelist += %s", exe);
 }
 
 // ---------- 共享状态（供已注入的 DLL 读取） ----------
@@ -556,8 +550,17 @@ static void StopServer() {
 }
 
 // ---------- 托盘 ----------
+static bool TrayPausedNow() {
+    return g_shared && g_shared->paused != 0;
+}
+
 static void BuildTrayTip() {
-    const wchar_t* mode = L"仅统计名单内应用";
+    // 暂停状态只读共享内存（服务端 SetPaused 同步写入），状态栏与托盘双处可见
+    if (TrayPausedNow()) {
+        wcscpy_s(g_trayTip, L"TypeStat · 已暂停");
+        return;
+    }
+    const wchar_t* mode = L"仅名单模式";
     if (g_newApp == NA_AUTO) mode = L"自动统计所有应用";
     else if (g_newApp == NA_NOTIFY) mode = L"新应用会提醒";
     swprintf_s(g_trayTip, L"TypeStat · %s", mode);
@@ -588,9 +591,11 @@ static void TrayAdd() {
     wcscpy_s(nid.szTip, g_trayTip);
     g_trayOk = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     if (g_trayOk) {
+        wcscpy_s(g_lastSentTip, g_trayTip);
         KillTimer(g_wnd, TIMER_TRAY);
         Log("tray icon added");
     } else {
+        g_lastSentTip[0] = 0;
         // 登录自启常常早于 explorer 的托盘就绪，NIM_ADD 会失败：定时重试直到成功
         SetTimer(g_wnd, TIMER_TRAY, 2000, nullptr);
         Log("tray add failed, retry in 2s");
@@ -600,13 +605,17 @@ static void TrayAdd() {
 static void TraySetTip() {
     if (!g_trayOk) return;
     BuildTrayTip();
+    if (wcscmp(g_lastSentTip, g_trayTip) == 0) return;
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_wnd;
     nid.uID = 1;
     nid.uFlags = NIF_TIP;
     wcscpy_s(nid.szTip, g_trayTip);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        wcscpy_s(g_lastSentTip, g_trayTip);
+        Log("tray tip updated: paused=%d newapp=%d wl=%d", TrayPausedNow() ? 1 : 0, g_newApp, (int)g_wlN);
+    }
 }
 
 static void TrayBalloon(const wchar_t* title, const wchar_t* text) {
@@ -690,8 +699,9 @@ static void HandleForeground(HWND hwnd) {
     strncpy_s(g_lastUnknown, app, _TRUNCATE);
 
     // 名单外：只有"提醒"模式弹气泡，且每个应用每次运行只提示一次
-    if (g_newApp == NA_NOTIFY && !PromptedBefore(app) && g_promptedN < 16) {
+    if (g_newApp == NA_NOTIFY && !PromptedBefore(app) && g_promptedN < 32) {
         strncpy_s(g_prompted[g_promptedN++], sizeof(g_prompted[0]), app, sizeof(g_prompted[0]) - 1);
+        strncpy_s(g_balloonApp, sizeof(g_balloonApp), app, _TRUNCATE);
         wchar_t msg[256];
         swprintf_s(msg, L"「%S」未启用统计，点击此提示添加到白名单", app);
         TrayBalloon(L"TypeStat", msg);
@@ -796,6 +806,146 @@ static void PrintStats(bool reset) {
 }
 
 // ---------- 窗口过程 ----------
+// ---------- 第 6 轮：托盘经本机 API 添加白名单（复用服务端校验） ----------
+// 与 TypeStatServer.cpp CleanExe 同规则：转小写、1..31 字符、必须含点、仅 [a-z0-9._-]。
+static bool ValidWlName(const char* raw, char* out, size_t cch) {
+    if (!raw || !*raw || !out || cch < 4) return false;
+    size_t n = strlen(raw);
+    if (n > 31) return false;
+    bool hasDot = false;
+    char tmp[96] = {0};
+    for (size_t i = 0; i < n; ++i) {
+        char c = raw[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.') hasDot = true;
+        tmp[i] = c;
+    }
+    if (!hasDot) return false;
+    strncpy_s(out, cch, tmp, _TRUNCATE);
+    return true;
+}
+
+static bool ReadServerInfo(int& port, std::string& token) {
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\%s", g_dataDir, TS_SERVER_JSON);
+    HANDLE h = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[1024] = {0};
+    DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+    if (!got) return false;
+    JVal v;
+    if (!ParseJson(std::string(buf, got), v)) return false;
+    const JVal* p = v.get("port");
+    const JVal* tk = v.get("token");
+    if (!p || p->t != JVal::NUM) return false;
+    port = (int)p->asInt();
+    token = (tk && tk->t == JVal::STR) ? tk->str : "";
+    return port > 0 && port < 65536;
+}
+
+// 只访问 127.0.0.1；返回 false 时 err 为简短中文（用于气泡反馈）
+static bool ApiWhitelistAdd(const char* name, std::wstring& err) {
+    int port = 0;
+    std::string token;
+    if (!ReadServerInfo(port, token)) {
+        err = L"统计服务未运行";
+        return false;
+    }
+    HINTERNET ses = WinHttpOpen(L"TypeStatLoader", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) { err = L"无法初始化本机连接"; return false; }
+    WinHttpSetTimeouts(ses, 600, 600, 600, 1200);
+    bool ok = false;
+    HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", (INTERNET_PORT)port, 0);
+    if (con) {
+        HINTERNET req = WinHttpOpenRequest(con, L"POST", L"/api/settings/whitelist", nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+        if (req) {
+            std::wstring hdrs = L"X-TypeStat-Token: ";
+            hdrs.append(token.begin(), token.end());
+            hdrs += L"\r\nContent-Type: application/json\r\n";
+            std::string body = std::string("{\"add\":\"") + name + "\"}";
+            if (WinHttpSendRequest(req, hdrs.c_str(), (DWORD)-1L,
+                                   (LPVOID)body.data(), (DWORD)body.size(),
+                                   (DWORD)body.size(), 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                std::string out;
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req, &avail)) break;
+                    if (!avail) break;
+                    std::string chunk(avail, '\0');
+                    DWORD got = 0;
+                    if (!WinHttpReadData(req, &chunk[0], avail, &got)) break;
+                    chunk.resize(got);
+                    out += chunk;
+                    if (out.size() > (1u << 18)) break;
+                }
+                JVal v;
+                if (ParseJson(out, v)) {
+                    const JVal* o = v.get("ok");
+                    if (o && o->t == JVal::BOOL && o->b) {
+                        ok = true;
+                    } else {
+                        const JVal* e = v.get("error");
+                        std::wstring we = e ? e->asW() : L"";
+                        if (we == L"invalid name") err = L"进程名不合法";
+                        else if (we == L"whitelist full") err = L"白名单已满（最多 32 个）";
+                        else if (we == L"write config failed") err = L"写入配置失败";
+                        else if (we.find(L"token") != std::wstring::npos) err = L"服务令牌校验失败";
+                        else err = we.empty() ? L"添加失败" : we;
+                    }
+                } else {
+                    err = L"服务响应异常";
+                }
+            } else {
+                err = L"统计服务未响应";
+            }
+            WinHttpCloseHandle(req);
+        }
+        WinHttpCloseHandle(con);
+    } else {
+        err = L"统计服务未运行";
+    }
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+// 托盘添加：校验 → 本机 API → 立即重载配置/共享名单/托盘提示 → 气泡反馈
+static bool TrayAddApp(const char* raw, const wchar_t* source) {
+    char norm[64] = {0};
+    if (!ValidWlName(raw, norm, sizeof(norm))) {
+        TrayBalloon(L"TypeStat", L"无法添加：进程名不符合白名单规则（含扩展名，最多 31 字符）");
+        Log("tray add (%S): invalid name", source ? source : L"?");
+        return false;
+    }
+    if (IsWhitelisted(norm)) {
+        Log("tray add (%S): %s already whitelisted", source ? source : L"?", norm);
+        return true;
+    }
+    std::wstring err;
+    if (!ApiWhitelistAdd(norm, err)) {
+        wchar_t msg[192];
+        swprintf_s(msg, L"添加失败：%s", err.c_str());
+        TrayBalloon(L"TypeStat", msg);
+        Log("tray add (%S) failed: %s", source ? source : L"?", norm);
+        return false;
+    }
+    ReloadConfig();       // 白名单、共享名单、菜单判断立即生效
+    wchar_t msg[160];
+    swprintf_s(msg, L"已添加「%S」，立即生效", norm);
+    TrayBalloon(L"TypeStat", msg);
+    Log("tray add (%S): %s", source ? source : L"?", norm);
+    return true;
+}
+
 // 拉起独立的 UI 进程（S9：原生 Win32，独立进程，只走 HTTP API）。
 // 单实例由 UI 自己用互斥体保证：第二次启动会把已有窗口提到前台。
 static void LaunchUI() {
@@ -827,46 +977,50 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TRAY:
         if (LOWORD(lp) == NIN_BALLOONUSERCLICK) {
-            // 只处理"点击提醒气泡"：把最近一个未启用应用加入白名单
+            // 只处理"点击提醒气泡"：加入该气泡对应的应用（而非后来变化的最近未知应用）
             char app[64] = {0};
-            strncpy_s(app, g_lastUnknown, _TRUNCATE);
+            strncpy_s(app, g_balloonApp, _TRUNCATE);
+            g_balloonApp[0] = 0;
             if (*app && !IsWhitelisted(app)) {
-                AddWhitelist(app);
-                HWND fg = GetForegroundWindow();
-                DWORD pid = 0;
-                if (fg) GetWindowThreadProcessId(fg, &pid);
-                if (pid) HookPid(pid, app);
-                wchar_t m[160];
-                swprintf_s(m, L"已添加「%S」，立即生效", app);
-                TrayBalloon(L"TypeStat", m);
+                TrayAddApp(app, L"balloon");
             }
         } else if (LOWORD(lp) == WM_LBUTTONUP) {
-            LaunchUI();          // 左键：打开统计窗口
+            LaunchUI();          // 左键：打开/唤出统计窗口（UI 单实例负责前置）
         } else if (LOWORD(lp) == WM_RBUTTONUP) {
+            // 先捕获当前前台进程名（只取进程名，不读窗口标题）；菜单弹出后前台会变成 loader
+            char fgApp[64] = {0};
+            bool canAdd = false;
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid && fgPid != GetCurrentProcessId() &&
+                ExeNameOf(fgPid, fgApp, sizeof(fgApp)) && *fgApp) {
+                char norm[64] = {0};
+                if (ValidWlName(fgApp, norm, sizeof(norm)) &&
+                    !IsWhitelisted(norm) && !IsShellNoise(norm) &&
+                    _strnicmp(norm, "typestat", 8) != 0) {
+                    strncpy_s(fgApp, sizeof(fgApp), norm, _TRUNCATE);
+                    canAdd = true;
+                }
+            }
+            Log("tray menu: fg=%s canAdd=%d", fgApp[0] ? fgApp : "-", canAdd ? 1 : 0);
             HMENU m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, 1, L"添加当前应用到白名单");
+            if (canAdd) AppendMenuW(m, MF_STRING, 1, L"添加当前应用到白名单");
             AppendMenuW(m, MF_STRING, 2, L"查看统计");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, 3, L"退出");
             POINT pt; GetCursorPos(&pt);
             SetForegroundWindow(h);
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+            PostMessageW(h, WM_NULL, 0, 0);   // 让菜单正确收起（MS 推荐）
             DestroyMenu(m);
-            if (cmd == 1) {
-                HWND fg = GetForegroundWindow();
-                DWORD pid = 0;
-                if (fg) GetWindowThreadProcessId(fg, &pid);
-                char app[64] = {0};
-                if (pid && ExeNameOf(pid, app, sizeof(app)) && *app) {
-                    AddWhitelist(app);
-                    HookPid(pid, app);
-                    wchar_t msg[160];
-                    swprintf_s(msg, L"已添加「%S」，立即生效", app);
-                    TrayBalloon(L"TypeStat", msg);
-                }
+            if (cmd == 1 && canAdd) {
+                TrayAddApp(fgApp, L"menu");
+            } else if (cmd == 2) {
+                LaunchUI();
+            } else if (cmd == 3) {
+                PostMessageW(h, WM_CLOSE, 0, 0);
             }
-            else if (cmd == 2) { LaunchUI(); }
-            else if (cmd == 3) { PostMessageW(h, WM_CLOSE, 0, 0); }
         }
         return 0;
 
@@ -884,6 +1038,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_evtReload && WaitForSingleObject(g_evtReload, 0) == WAIT_OBJECT_0) {
                 ReloadConfig();
+            }
+            // 暂停/恢复由服务端写入共享内存，托盘提示最迟 300ms 内同步
+            static bool lastPaused = false;
+            bool nowPaused = TrayPausedNow();
+            if (nowPaused != lastPaused) {
+                lastPaused = nowPaused;
+                TraySetTip();
             }
             static int pollTick = 0;
             if (++pollTick >= 10) {          // 约 3 秒一次
@@ -907,7 +1068,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_evtStop) SetEvent(g_evtStop);
         NOTIFYICONDATAW nid = {};
         nid.cbSize = sizeof(nid); nid.hWnd = h; nid.uID = 1;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        BOOL trayDel = Shell_NotifyIconW(NIM_DELETE, &nid);
+        g_trayOk = false;
+        g_lastSentTip[0] = 0;
+        Log("tray icon removed ok=%d", trayDel ? 1 : 0);
         PostQuitMessage(0);
         return 0;
     }
@@ -1028,6 +1192,7 @@ int main(int argc, char** argv) {
                     }, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     StartServer();
+    Log("loader version %s", TS_LOADER_VER);
     Log("loader started, dll=%S, %d whitelist entries", g_dll, g_wlN);
     HandleForeground(GetForegroundWindow());
 

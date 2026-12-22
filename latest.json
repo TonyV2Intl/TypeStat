@@ -1,8 +1,8 @@
 {
-  "version": "0.5.15",
-  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.5.15/TypeStat-0.5.15-win64.zip",
-  "changelog": "修打开应用后头几个字符偶尔少计：消息通道原来有个看门狗，只要 TSF 报过一次字符就把消息通道压 30 秒，导致两条通道的时间窗错开——第一个字符落在 TSF context 建立之前，消息通道收到它的 WM_CHAR，后两个由 TSF 计到，合计永远少一个。现在取消这道拦截，所有字符一律进 200ms 待确认队列，到点按 TSF 实际计到的字符数差额补足（flush#1 日志可看 n / tsf 两个数）。真机验证：记事本逐字输入 10/10、连续输入 15/15，Edge 文本框 10/10 且无重复计数。",
-  "sha256": "6df92297f21da7cdec22bc266caccf3830f302c57a798a79e08e4ae85431b192",
-  "size": 1874285,
-  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.5.15"
+  "version": "0.6.0",
+  "download_url": "https://github.com/TonyV2Intl/TypeStat/releases/download/v0.6.0/TypeStat-0.6.0-win64.zip",
+  "changelog": "v0.6.0 界面重构：原生 Win32 外壳改用 Direct2D + DirectWrite 自绘（`--gdi` 可回退 GDI+），完成概览、应用明细、隐私说明与设置页；接入命名管道实时刷新（不可用时自动回退 2s HTTP 轮询），新增首次启动引导、状态 Banner、托盘菜单与气泡通知；修复设置页错误条遮挡与管道残留连接后回退轮询问题。统计与隐私边界不变：只记字符数，不保存输入内容、按键序列、剪贴板或窗口标题；本版为内测未签名版本。",
+  "sha256": "24e567070604403a0ebbf136bbdd79dc6ccc316abbb2660baac1652beb1b269c",
+  "size": 2054983,
+  "page_url": "https://github.com/TonyV2Intl/TypeStat/releases/tag/v0.6.0"
 }

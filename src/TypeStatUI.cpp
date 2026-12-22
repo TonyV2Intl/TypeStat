@@ -17,6 +17,7 @@
 #include <winsock2.h>    // PortAlive 裸 socket（必须在 windows.h 之前）
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <imm.h>
 #include <objidl.h>      // PROPID（GDI+ 头文件需要，WIN32_LEAN_AND_MEAN 下不自带）
 #include <gdiplus.h>
 #include <winhttp.h>
@@ -32,12 +33,25 @@
 #include "json_min.h"
 #include "update_common.h"
 #include "update_client.h"
+#include "ui/ShellView.h"   // v0.6：Direct2D 渲染底座 + 主窗口骨架（--gdi 可回退）
+#include "ui/D2DBase.h"     // Diag()：D2D 初始化诊断
+#include "ui/LivePipe.h"    // 第 3 轮：命名管道实时通知（失败回退 HTTP 轮询）
 
 using namespace Gdiplus;
 
-#define TS_UI_VER    "0.5.15"
-#define TS_UI_VER_W  L"0.5.15"
+#define TS_UI_VER    "0.6.0"
+#define TS_UI_VER_W  L"0.6.0"
 static const wchar_t* kClass = L"TypeStatUIWnd";
+
+// ---------- 渲染后端 ----------
+// v0.6 第 2 轮：默认走 Direct2D + DirectWrite 底座（TsShell::Frame 绘制新骨架，
+// 数据为占位值）；--gdi 参数或 TYPESTAT_UI_GDI=1 时回退旧 GDI+ 路径（v0.5.15
+// 的全部界面与逻辑原样保留，可作为回归对照与诊断通道）。
+// --dcrt / TYPESTAT_UI_DCRT=1：强制 DC 呈现路径（远程接管的控制台上
+// HwndRenderTarget 呈现可能不出屏，挂机宝场景用它；本地真机不需要）。
+// D2D 初始化失败也会自动回退，进程永远可用。
+static bool g_useD2D  = true;
+static bool g_forceDcrt = false;
 
 // ---------- 应用图标 ----------
 // 资源 ID 1（src/app.rc → app.ico，9 个尺寸）。按目标尺寸取最合适的一档，
@@ -152,12 +166,14 @@ static bool ApplyTheme(HWND h) {
 }
 
 // ---------- 数据 ----------
-struct AppRow { std::wstring app; std::wstring full; long long chars = 0; long long bulk = 0; };
+struct AppRow { std::wstring app; std::wstring full; long long chars = 0; long long bulk = 0;
+                long long commit = 0, passthru = 0; };
 struct DayRow { std::wstring day; long long chars = 0; };
 
 struct Summary {
     bool      ok = false;
     long long chars = 0, commit = 0, passthru = 0, bulk = 0;
+    long long pwdSkip = 0, cancel = 0, noop = 0, events = 0;
     std::vector<AppRow> apps;
     std::vector<DayRow> days;
 };
@@ -223,6 +239,18 @@ struct AppDetail {
 };
 static AppDetail g_detail;
 
+// ---------- 应用明细页（第 4 轮）：仅按当前范围缓存列表 + 选中应用详情 ----------
+struct AppsPageData {
+    bool         loaded = false;
+    int          range = 0;            // 0=7d 1=30d 2=all
+    std::wstring selectedFull;         // 选中的数据库进程名（空=未选中）
+    Summary      list;                 // /api/summary?range=<当前范围>
+    bool         detailOk = false;
+    Summary      detail;               // /api/app?name=<选中>&range=<当前范围>
+};
+static AppsPageData g_appsPage;
+static const wchar_t* kAppRangeApi[3] = { L"7d", L"30d", L"all" };
+
 // 当前范围对应的 Summary（g_rangeIdx -> g_data）
 static const Summary& SumFor(int idx) {
     switch (idx) {
@@ -236,6 +264,16 @@ static const Summary& SumFor(int idx) {
 // 前向声明：FetchApp 依赖下面的 FillSummary / 民用历补齐，DoAction 先用
 static bool FetchApp(int port, const std::string& token, AppDetail& d);
 static void LoadData();
+static void SyncShellOverview();
+static void LoadAppsData();
+static void LoadSelectedApp();
+static void SyncAppsView();
+static void LoadSettingsPage();
+static void SyncSettingsView();
+static void RunSelfcheck();
+static void RefreshRuntimeFlags(bool force);
+static void InitOnboarding();
+static void HandleShellAction(HWND h, int act);
 
 // ---------- 缩放 ----------
 static float g_scale = 1.0f;
@@ -1170,6 +1208,10 @@ static void FillSummary(const JVal& root, Summary& s) {
     s.commit = gi("commit");
     s.passthru = gi("passthru");
     s.bulk = gi("bulk");
+    s.pwdSkip = gi("pwd_skip");
+    s.cancel = gi("cancel");
+    s.noop = gi("noop");
+    s.events = gi("events");
     s.ok = true;
 
     const JVal* apps = root.get("apps");
@@ -1179,12 +1221,16 @@ static void FillSummary(const JVal& root, Summary& s) {
             const JVal* n = a.get("app");
             const JVal* c = a.get("chars");
             const JVal* b = a.get("bulk");
+            const JVal* cm = a.get("commit");
+            const JVal* ps = a.get("passthru");
             if (!n || !c) continue;
             AppRow r;
             r.full = n->asW();               // 查询名：数据库里的原始进程名
             r.app = r.full;                  // 显示名默认同查询名
             r.chars = c->asInt();
             r.bulk = b ? b->asInt() : 0;
+            r.commit = cm ? cm->asInt() : 0;
+            r.passthru = ps ? ps->asInt() : 0;
             if (r.app.size() > 4 && r.app.compare(r.app.size() - 4, 4, L".exe") == 0)
                 r.app.resize(r.app.size() - 4);
             // 只留真正有打字量的应用：0 字行是初始化/空事件带出来的噪音
@@ -1250,6 +1296,8 @@ static bool FetchApp(int port, const std::string& token, AppDetail& d) {
     return true;
 }
 
+static bool g_dataLoaded = false;      // 首次 LoadData 是否已完成（区分“加载中”与“服务未运行”）
+
 static void LoadData() {
     g_data.err[0] = 0;
     int port = 0;
@@ -1299,6 +1347,214 @@ static void LoadData() {
     } else {
         g_set.ok = false;
     }
+    g_dataLoaded = true;
+    SyncShellOverview();
+    RefreshRuntimeFlags(false);
+    SyncSettingsView();          // 同步权限/SAC Banner 所需字段（不触碰输入与焦点）
+}
+
+// ---------- D2D 概览数据快照（第 3 轮） ----------
+// 只读 g_data / g_set，不改变原有业务逻辑；应用名取数据库中的进程名（无窗口标题/内容）。
+static void SyncShellOverview() {
+    if (!g_useD2D) return;
+    TsShell::Overview o;
+    if (!g_dataLoaded)                          o.status = TsShell::ST_LOADING;
+    else if (!g_data.serverUp)                  o.status = TsShell::ST_SERVER_DOWN;
+    else if (g_set.ok && g_set.paused)          o.status = TsShell::ST_PAUSED;
+    else                                        o.status = TsShell::ST_OK;
+
+    o.todayChars = g_data.today.chars; o.todayCommit = g_data.today.commit;
+    o.todayPassthru = g_data.today.passthru;
+    o.yestChars = g_data.yest.chars;   o.yestCommit = g_data.yest.commit;
+    o.yestPassthru = g_data.yest.passthru;
+    o.totalChars = g_data.all.chars;   o.totalCommit = g_data.all.commit;
+    o.totalPassthru = g_data.all.passthru;
+
+    if (g_data.serverUp) {
+        for (const auto& a : g_data.today.apps) {
+            if (a.chars <= 0) continue;
+            TsShell::AppItem it;
+            it.name = a.full.empty() ? a.app : a.full;   // 真实进程名
+            it.chars = a.chars;
+            it.commit = a.commit;
+            it.passthru = a.passthru;
+            o.apps.push_back(std::move(it));
+        }
+        for (const auto& d : g_data.week.days) {
+            TsShell::DayItem it;
+            it.day = d.day;
+            it.chars = d.chars;
+            o.days.push_back(std::move(it));
+        }
+    }
+    o.updated = g_data.updated;
+    TsShell::SetOverview(o);
+}
+
+// ---------- 应用明细页：定向取数（第 4 轮） ----------
+// 只读本机现有 HTTP API：/api/health + /api/settings + 当前范围 /api/summary
+// + 选中应用 /api/app；不扫描无关范围，不直接访问数据库/事件文件。
+static void LoadAppsData() {
+    g_data.err[0] = 0;
+    int port = 0;
+    std::string token;
+    bool haveJson = ReadServerJson(port, token);
+    g_data.port = port;
+    g_data.token = token;
+
+    std::string health;
+    g_data.serverUp = haveJson && HttpGet(port, L"/api/health", health);
+    if (g_data.serverUp) {
+        JVal hv;
+        if (ParseJson(health, hv)) {
+            const JVal* r = hv.get("retention_days");
+            if (r && r->asInt() > 0) g_data.retention = (int)r->asInt();
+        }
+        LoadSettings();                    // 暂停状态等（应用页 Banner 用）
+        Summary ns;
+        if (FetchOne(port, kAppRangeApi[g_appsPage.range], ns)) {
+            if (g_appsPage.range == 0) UiFillDaysBack(ns, 7);
+            else if (g_appsPage.range == 1) UiFillDaysBack(ns, 30);
+            else UiFillDaysAll(ns);
+            g_appsPage.list = ns;
+            // 切换范围后选中应用不在当前范围：清空选中（右侧回引导态）
+            if (!g_appsPage.selectedFull.empty()) {
+                bool found = false;
+                for (const auto& ap : ns.apps) {
+                    if (ap.full == g_appsPage.selectedFull && ap.chars > 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) g_appsPage.selectedFull.clear();
+            }
+            if (!g_appsPage.selectedFull.empty()) {
+                AppDetail d;
+                d.full = g_appsPage.selectedFull;
+                d.disp = g_appsPage.selectedFull;
+                if (d.disp.size() > 4 &&
+                    d.disp.compare(d.disp.size() - 4, 4, L".exe") == 0)
+                    d.disp.resize(d.disp.size() - 4);
+                d.rangeIdx = g_appsPage.range;
+                if (FetchApp(port, token, d)) {
+                    g_appsPage.detail = d.sum;
+                    g_appsPage.detailOk = true;
+                } else {
+                    g_appsPage.detail = Summary();
+                    g_appsPage.detailOk = false;
+                }
+            } else {
+                g_appsPage.detail = Summary();
+                g_appsPage.detailOk = false;
+            }
+        } else {
+            g_data.serverUp = false;
+            g_set.ok = false;
+            g_appsPage.list = Summary();
+            g_appsPage.detail = Summary();
+            g_appsPage.detailOk = false;
+        }
+    } else {
+        g_set.ok = false;
+        g_appsPage.list = Summary();
+        g_appsPage.detail = Summary();
+        g_appsPage.detailOk = false;
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    swprintf_s(g_data.updated, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    g_appsPage.loaded = true;
+    SyncAppsView();
+    RefreshRuntimeFlags(false);
+    SyncSettingsView();
+}
+
+// 切换选中应用：只重取 /api/app（当前范围详情），不重拉应用列表
+static void LoadSelectedApp() {
+    if (g_appsPage.selectedFull.empty()) {
+        g_appsPage.detail = Summary();
+        g_appsPage.detailOk = false;
+        SyncAppsView();
+        return;
+    }
+    int port = 0;
+    std::string token;
+    if (!ReadServerJson(port, token)) {
+        g_data.serverUp = false;
+        g_set.ok = false;
+        g_appsPage.detail = Summary();
+        g_appsPage.detailOk = false;
+    } else {
+        AppDetail d;
+        d.full = g_appsPage.selectedFull;
+        d.disp = g_appsPage.selectedFull;
+        if (d.disp.size() > 4 &&
+            d.disp.compare(d.disp.size() - 4, 4, L".exe") == 0)
+            d.disp.resize(d.disp.size() - 4);
+        d.rangeIdx = g_appsPage.range;
+        if (FetchApp(port, token, d)) {
+            g_data.serverUp = true;
+            g_appsPage.detail = d.sum;
+            g_appsPage.detailOk = true;
+        } else {
+            g_data.serverUp = false;
+            g_set.ok = false;
+            g_appsPage.detail = Summary();
+            g_appsPage.detailOk = false;
+        }
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    swprintf_s(g_data.updated, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    SyncAppsView();
+}
+
+static void SyncAppsView() {
+    if (!g_useD2D) return;
+    TsShell::AppsView a;
+    if (!g_appsPage.loaded)                         a.status = TsShell::ST_LOADING;
+    else if (!g_data.serverUp)                      a.status = TsShell::ST_SERVER_DOWN;
+    else if (g_set.ok && g_set.paused)              a.status = TsShell::ST_PAUSED;
+    else                                            a.status = TsShell::ST_OK;
+    a.range = g_appsPage.range;
+    a.updated = g_data.updated;
+    if (g_data.serverUp) {
+        a.totalChars = g_appsPage.list.chars;
+        for (const auto& ap : g_appsPage.list.apps) {
+            if (ap.chars <= 0) continue;
+            TsShell::AppStat s;
+            s.name = ap.full.empty() ? ap.app : ap.full;   // 真实进程名
+            s.chars = ap.chars;
+            s.commit = ap.commit;
+            s.passthru = ap.passthru;
+            s.bulk = ap.bulk;
+            a.apps.push_back(std::move(s));
+        }
+        if (g_appsPage.range == 0)      a.rangeDays = 7;
+        else if (g_appsPage.range == 1) a.rangeDays = 30;
+        else {
+            int nd = (int)g_appsPage.list.days.size();
+            a.rangeDays = nd > 0 ? nd : 1;
+        }
+        a.selected = g_appsPage.selectedFull;
+        a.detailOk = g_appsPage.detailOk && g_appsPage.detail.ok;
+        if (a.detailOk) {
+            a.detail.name = g_appsPage.selectedFull;
+            a.detail.chars = g_appsPage.detail.chars;
+            a.detail.commit = g_appsPage.detail.commit;
+            a.detail.passthru = g_appsPage.detail.passthru;
+            a.detail.bulk = g_appsPage.detail.bulk;
+            a.detail.pwdSkip = g_appsPage.detail.pwdSkip;
+            for (const auto& dr : g_appsPage.detail.days) {
+                TsShell::DayItem it;
+                it.day = dr.day;
+                it.chars = dr.chars;
+                a.detail.days.push_back(std::move(it));
+            }
+        }
+    }
+    TsShell::SetApps(a);
 }
 
 // ---------- 绘制基元（入参一律逻辑坐标） ----------
@@ -2787,6 +3043,722 @@ static void ApplyDpi(HWND h) {
     CreateFonts();
 }
 
+// 第 3 轮：数据/状态刷新时只失效必要区域（顶栏 + 内容区 + 状态栏），
+// 保留侧栏（导航/隐私承诺静态）不重绘。D2D 未启用时退回整窗失效（旧路径不变）。
+static bool g_shellLiveArmed = false;
+static void InvalidateShellAreas(HWND h, bool includeTop) {
+    if (!TsShell::Active()) { InvalidateRect(h, nullptr, FALSE); return; }
+    RECT rc;
+    if (!GetClientRect(h, &rc)) return;
+    float sc = TsD2D::Scale();
+    if (sc <= 0.f) sc = 1.f;
+    RECT content;
+    content.left = (LONG)(220.f * sc);
+    content.top = (LONG)((includeTop ? 0.f : 56.f) * sc);
+    content.right = rc.right;
+    content.bottom = rc.bottom - (LONG)(30.f * sc);
+    if (content.bottom > content.top && content.right > content.left)
+        InvalidateRect(h, &content, FALSE);
+    RECT status;
+    status.left = 0;
+    status.top = (LONG)(rc.bottom - 30.f * sc);
+    status.right = rc.right;
+    status.bottom = rc.bottom;
+    if (status.top < 0) status.top = 0;
+    InvalidateRect(h, &status, FALSE);
+    if (includeTop) {
+        RECT top{ 0, 0, rc.right, (LONG)(56.f * sc) };
+        InvalidateRect(h, &top, FALSE);
+    }
+}
+
+// 当前 Shell 页面是应用明细时走定向刷新，其余保持原 LoadData 链路
+static bool ShellOnAppsPage() {
+    return TsShell::Active() && TsShell::Nav() == 1;
+}
+static void RefreshShellPage() {
+    RefreshRuntimeFlags(false);
+    if (ShellOnAppsPage()) LoadAppsData();
+    else if (TsShell::Active() && TsShell::Nav() >= 2) LoadSettingsPage();
+    else LoadData();
+}
+
+// ---------- 第 5 轮：设置/隐私页数据与动作 ----------
+static std::wstring g_shellErr;
+static std::vector<TsShell::CheckItem> g_checks;
+static bool g_checksRan = false;
+static bool g_checksUp = false;   // 第 6 轮：自检时的服务态，服务恢复/掉线后自动重跑一次
+static bool g_settingsLoaded = false;
+static bool g_loaderRunning = false, g_loaderElevated = false, g_uiElevated = false;
+static DWORD g_loaderPid = 0;
+static std::wstring g_loaderDetail;
+static int g_sacState = -1;            // 第 6 轮：真实 SAC 策略状态
+static DWORD g_runtimeFlagsTick = 0;
+
+static std::wstring FriendlyShellErr(const std::wstring& e) {
+    if (e.empty()) return L"操作失败";
+    if (e == L"invalid name") return L"进程名不合法";
+    if (e == L"whitelist full") return L"白名单已满（最多 32 个）";
+    if (e == L"write config failed") return L"写入 config.ini 失败，请检查程序目录权限";
+    if (e == L"days out of range") return L"保留天数需在 30 到 3650 之间";
+    if (e == L"proxy must be host:port") return L"代理格式应为 host:port，例如 127.0.0.1:7890";
+    if (e == L"unknown mirror") return L"未知的镜像源";
+    if (e == L"mode must be auto|notify|off") return L"新应用模式不合法";
+    if (e.find(L"token") != std::wstring::npos) return L"服务令牌校验失败，请重启统计服务";
+    return e;
+}
+
+static bool TokenElevated(HANDLE hProcess, bool& elev) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION te{};
+    DWORD sz = sizeof(te);
+    bool ok = GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &sz) != 0;
+    if (ok) elev = te.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return ok;
+}
+
+static bool ProcessElevated(DWORD pid, bool& elev) {
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return false;
+    bool ok = TokenElevated(hp, elev);
+    CloseHandle(hp);
+    return ok;
+}
+
+static void DetectLoaderProc() {
+    g_loaderRunning = false;
+    g_loaderElevated = false;
+    g_loaderPid = 0;
+    g_loaderDetail = L"未检测到进程";
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"TypeStatLoader.exe") == 0) {
+                g_loaderRunning = true;
+                g_loaderPid = pe.th32ProcessID;
+                wchar_t b[64];
+                swprintf_s(b, L"PID %lu", (unsigned long)g_loaderPid);
+                g_loaderDetail = b;
+                bool ev = false;
+                if (ProcessElevated(g_loaderPid, ev)) g_loaderElevated = ev;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+static void RunSelfcheck() {
+    bool uiEv = false;
+    HANDLE self = GetCurrentProcess();
+    if (TokenElevated(self, uiEv)) g_uiElevated = uiEv;
+    DetectLoaderProc();
+    g_checks.clear();
+    auto add = [&](const wchar_t* label, bool ok, const std::wstring& detail) {
+        TsShell::CheckItem c;
+        c.label = label;
+        c.ok = ok;
+        c.detail = detail;
+        g_checks.push_back(std::move(c));
+    };
+
+    // 1. 统计服务
+    add(L"统计服务", g_data.serverUp,
+        g_data.serverUp ? std::wstring(L"127.0.0.1 正常") : std::wstring(L"未响应 /api/health"));
+
+    // 2. 加载器进程
+    if (g_loaderRunning) {
+        wchar_t b[64];
+        swprintf_s(b, L"运行中 PID %lu", (unsigned long)g_loaderPid);
+        add(L"加载器进程", true, b);
+    } else {
+        add(L"加载器进程", false, L"未找到 TypeStatLoader");
+    }
+
+    // 3. 加载器权限（需 ≥ 当前界面；管理员宿主需加载器也提权）
+    bool lEv = false;
+    bool lTok = g_loaderRunning && ProcessElevated(g_loaderPid, lEv);
+    bool permOk = false;
+    std::wstring permDetail;
+    if (!g_loaderRunning) {
+        permDetail = L"加载器未运行，无法检测";
+    } else if (!lTok) {
+        permDetail = L"读取进程令牌受限";
+    } else if (lEv) {
+        permOk = true;
+        permDetail = L"已提权（管理员）";
+    } else if (g_uiElevated) {
+        permOk = false;
+        permDetail = L"普通权限 < 当前界面";
+    } else {
+        permOk = true;
+        permDetail = L"普通权限（≥ 当前界面）";
+    }
+    g_loaderElevated = lTok && lEv;
+    add(L"加载器权限", permOk, permDetail);
+
+    // 4. 数据目录可写（真实临时探针，立即删除）
+    wchar_t dd[MAX_PATH] = {0};
+    bool dirOk = TsDataDir(dd, MAX_PATH);
+    bool writable = false;
+    if (dirOk) {
+        std::wstring probe = std::wstring(dd) + L"\\.ui_selfcheck.tmp";
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { writable = true; CloseHandle(h); }
+    }
+    add(L"数据目录", writable, writable ? std::wstring(L"可写")
+                                      : std::wstring(L"不可写（检查目录权限）"));
+
+    // 5. 配置文件（存在、非只读、可打开写入但不改动内容）
+    std::wstring ed = TsExeDir();
+    std::wstring cfg = ed.empty() ? L"" : (ed + L"\\config.ini");
+    bool cfgOk = false;
+    if (!cfg.empty()) {
+        DWORD attrs = GetFileAttributesW(cfg.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_READONLY)) {
+            HANDLE h = CreateFileW(cfg.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) { cfgOk = true; CloseHandle(h); }
+        }
+    }
+    add(L"配置文件", cfgOk, cfgOk ? std::wstring(L"config.ini 可写")
+                                  : std::wstring(L"缺失或只读"));
+
+    // 6. 运行时位数
+    add(L"系统位数", sizeof(void*) == 8,
+        sizeof(void*) == 8 ? std::wstring(L"64 位运行时") : std::wstring(L"非 64 位"));
+    g_checksRan = true;
+    g_checksUp = g_data.serverUp;
+}
+
+// ---------- 第 6 轮：首次启动标记 + 运行态权限/SAC 探测 ----------
+static int ReadSacPolicyState() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return -1;
+    DWORD v = 0, cb = sizeof(v), type = 0;
+    LONG rc = RegQueryValueExW(k, L"VerifiedAndReputablePolicyState", nullptr, &type,
+                               (BYTE*)&v, &cb);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD || cb != sizeof(v)) return -1;
+    if (v == 0 || v == 1 || v == 2) return (int)v;
+    return -1;
+}
+
+static void RefreshRuntimeFlags(bool force) {
+    DWORD now = GetTickCount();
+    if (!force && g_runtimeFlagsTick && (now - g_runtimeFlagsTick) < 1500) return;
+    g_runtimeFlagsTick = now;
+    bool ev = false;
+    if (TokenElevated(GetCurrentProcess(), ev)) g_uiElevated = ev;
+    DetectLoaderProc();
+    g_sacState = ReadSacPolicyState();
+}
+
+static bool OnboardMarkerExists() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, KEY_READ, &k)
+            != ERROR_SUCCESS) return false;
+    DWORD v = 0, cb = sizeof(v), type = 0;
+    LONG rc = RegQueryValueExW(k, L"Onboarded", nullptr, &type, (BYTE*)&v, &cb);
+    RegCloseKey(k);
+    return rc == ERROR_SUCCESS && type == REG_DWORD && cb == sizeof(v) && v != 0;
+}
+
+static bool SaveOnboardMarker() {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TypeStat\\UI", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    DWORD v = 1;
+    LONG rc = RegSetValueExW(k, L"Onboarded", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(k);
+    return rc == ERROR_SUCCESS;
+}
+
+static std::string TrimAscii(const std::string& in) {
+    size_t a = in.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = in.find_last_not_of(" \t\r\n");
+    return in.substr(a, b - a + 1);
+}
+
+// 默认配置：4 个默认白名单 + newapp=notify + 空代理 + 默认镜像。
+// 只读检查，不经 UI 写 config.ini。
+static bool ConfigLooksPristine(bool& exists) {
+    exists = false;
+    std::wstring ed = TsExeDir();
+    if (ed.empty()) return true;
+    std::wstring path = ed + L"\\config.ini";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    exists = true;
+    char buf[8192] = {0};
+    DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+
+    bool pristine = true;
+    bool inGen = false, inWl = false;
+    std::vector<std::string> wl;
+    std::string all(buf, got), cur;
+    for (size_t i = 0; i <= all.size(); ++i) {
+        char c = (i < all.size()) ? all[i] : '\n';
+        if (c == '\r') continue;
+        if (c != '\n') { cur += c; continue; }
+        std::string line = TrimAscii(cur);
+        cur.clear();
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            std::string sec = line;
+            for (auto& ch : sec) ch = (char)tolower((unsigned char)ch);
+            inGen = (sec == "[general]");
+            inWl = (sec == "[whitelist]");
+            continue;
+        }
+        if (inGen) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = TrimAscii(line.substr(0, eq));
+            std::string v = TrimAscii(line.substr(eq + 1));
+            for (auto& ch : k) ch = (char)tolower((unsigned char)ch);
+            if (k == "newapp") { if (!v.empty() && v != "notify") pristine = false; }
+            else if (k == "proxy") { if (!v.empty()) pristine = false; }
+            else if (k == "mirror") { if (!v.empty() && v != "ghproxy") pristine = false; }
+        } else if (inWl) {
+            size_t eq = line.find('=');
+            std::string nm = TrimAscii(eq == std::string::npos ? line : line.substr(0, eq));
+            for (auto& ch : nm) ch = (char)tolower((unsigned char)ch);
+            if (!nm.empty() && wl.size() < 64) wl.push_back(nm);
+        }
+    }
+    std::vector<std::string> def = { "chrome.exe", "msedge.exe", "notepad.exe", "winword.exe" };
+    std::sort(wl.begin(), wl.end());
+    std::sort(def.begin(), def.end());
+    if (wl != def) pristine = false;
+    return pristine;
+}
+
+static bool HasExistingSetup() {
+    // 只以 events.dat 是否有内容判断“已有数据”；空 stats.db 由服务端启动时创建，不作依据
+    wchar_t dd[MAX_PATH] = {0};
+    if (TsDataDir(dd, MAX_PATH)) {
+        std::wstring ev = std::wstring(dd) + L"\\" + TS_EVENT_NAME;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetFileAttributesExW(ev.c_str(), GetFileExInfoStandard, &fad) &&
+            (fad.nFileSizeHigh != 0 || fad.nFileSizeLow != 0)) return true;
+    }
+    bool cfgExists = false;
+    if (ConfigLooksPristine(cfgExists)) return false;   // 配置存在但仍是默认模板
+    return cfgExists ? true : false;
+}
+
+// WM_CREATE 调用：已有标记/配置/数据则自动补写标记并跳过；只有真正首次启动才显示引导。
+// 不修改白名单与 config.ini，不等待网络或服务。
+static void InitOnboarding() {
+    if (!g_useD2D || !TsShell::Active()) return;
+    if (OnboardMarkerExists()) return;
+    if (HasExistingSetup()) {
+        SaveOnboardMarker();          // 旧版本升级用户不再看到首次引导
+        return;
+    }
+    TsShell::SetOnboarding(true);
+}
+
+static void SyncSettingsView() {
+    if (!TsShell::Active()) return;
+    TsShell::SettingsView v;
+    if (!g_settingsLoaded) v.status = TsShell::ST_LOADING;
+    else if (!g_data.serverUp) v.status = TsShell::ST_SERVER_DOWN;
+    else if (g_set.ok && g_set.paused) v.status = TsShell::ST_PAUSED;
+    else v.status = TsShell::ST_OK;
+
+    v.paused = g_set.paused;
+    v.autostart = g_set.autostart;
+    v.autostartMode = g_set.mode;
+    v.newapp = (g_set.newapp == L"auto") ? 0 : ((g_set.newapp == L"off") ? 2 : 1);
+    v.retentionDays = g_set.retention;
+    v.proxy = g_set.proxy;
+    v.mirror = g_set.mirror;
+    v.whitelist = g_set.wl;
+    wchar_t dd[MAX_PATH] = {0};
+    if (TsDataDir(dd, MAX_PATH)) v.dataDir = dd;
+    std::wstring ed = TsExeDir();
+    if (!ed.empty()) v.configPath = ed + L"\\config.ini";
+    v.loaderRunning = g_loaderRunning;
+    v.loaderElevated = g_loaderElevated;
+    v.uiElevated = g_uiElevated;
+    v.loaderDetail = g_loaderDetail;
+    v.selfcheckRan = g_checksRan;
+    v.checks = g_checks;
+    v.sacState = g_sacState;
+    v.permLow = (g_loaderRunning && g_uiElevated && !g_loaderElevated);
+
+    UpdLock();
+    v.upd.phase = (int)InterlockedCompareExchange(&g_upd.phase, 0, 0);
+    v.upd.pct = (int)InterlockedCompareExchange(&g_upd.pct, 0, 0);
+    v.upd.attemptMirror = (int)InterlockedCompareExchange(&g_upd.mirror, 0, 0);
+    v.upd.busy = UpdBusy();
+    v.upd.got = g_upd.got;
+    v.upd.size = g_upd.size;
+    v.upd.ver = g_upd.ver;
+    v.upd.err = g_upd.err;
+    v.upd.stage = g_upd.stage;
+    v.upd.changelog = g_upd.changelog;
+    UpdUnlock();
+    v.upd.autoCheck = UpdAutoCheckEnabled();
+    v.error = g_shellErr;
+    v.updated = g_data.updated;
+    TsShell::SetSettings(v);
+}
+
+static void LoadSettingsPage() {
+    RefreshRuntimeFlags(false);
+    int port = 0;
+    std::string token;
+    bool haveJson = ReadServerJson(port, token);
+    g_data.port = port;
+    g_data.token = token;
+    std::string health;
+    g_data.serverUp = haveJson && HttpGet(port, L"/api/health", health);
+    if (g_data.serverUp) {
+        JVal hv;
+        if (ParseJson(health, hv)) {
+            const JVal* r = hv.get("retention_days");
+            if (r && r->asInt() > 0) g_data.retention = (int)r->asInt();
+        }
+        if (!LoadSettings()) {
+            g_data.serverUp = false;
+            g_set.ok = false;
+        }
+    } else {
+        g_set.ok = false;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    swprintf_s(g_data.updated, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    g_settingsLoaded = true;
+    if (TsShell::Active() && TsShell::Nav() == 3 &&
+        (!g_checksRan || (g_checksUp != g_data.serverUp))) RunSelfcheck();
+    SyncSettingsView();
+}
+
+static bool PostResetData(std::wstring& err) {
+    int port = 0;
+    std::string token;
+    if (!ReadServerJson(port, token)) { err = L"统计服务未运行"; return false; }
+    std::string body;
+    if (!HttpSend(port, L"POST", L"/api/reset", "", token, body)) {
+        err = L"请求失败：服务无响应"; return false;
+    }
+    JVal v;
+    if (!ParseJson(body, v)) { err = L"响应解析失败"; return false; }
+    const JVal* ok = v.get("ok");
+    if (ok && ok->t == JVal::BOOL && ok->b) return true;
+    const JVal* e = v.get("error");
+    err = e ? e->asW() : L"清空失败";
+    return false;
+}
+
+static void ShellSetAction(bool ok, const std::wstring& err, int inputField = 0) {
+    if (ok) {
+        g_shellErr.clear();
+        if (inputField) TsShell::InputResult(inputField, true);
+    } else {
+        g_shellErr = FriendlyShellErr(err);
+        if (inputField) TsShell::InputResult(inputField, false);
+    }
+    SyncSettingsView();
+}
+
+static void HandleShellAction(HWND h, int act) {
+    if (act <= 0) return;
+    if (act != 25) g_shellErr.clear();   // 旧的失败提示不跨操作残留
+    if (act == 6) {
+        InvalidateRect(h, nullptr, FALSE);
+        return;
+    }
+    if (act == 30) {
+        if (SaveOnboardMarker()) {
+            TsShell::CompleteOnboarding();
+            g_checksRan = false;
+            RefreshRuntimeFlags(true);
+            RefreshShellPage();
+            InvalidateRect(h, nullptr, FALSE);
+        } else {
+            TsShell::OnboardFailed(L"无法保存首次引导标记，请检查注册表权限");
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return;
+    }
+    if (act == 31) {
+        g_checksRan = false;
+        LoadSettingsPage();          // 会触发 RunSelfcheck（设置页 + 未自检）
+        InvalidateRect(h, nullptr, FALSE);
+        return;
+    }
+    if (act == 32) {
+        LoadSettingsPage();
+        InvalidateRect(h, nullptr, FALSE);
+        return;
+    }
+    if (act == 25) {
+        // 先确认系统注册了 windowsdefender: 协议（精简版/无安全中心应用的系统没有），
+        // 避免 ShellExecute 弹系统“需要一个新应用”对话框
+        HKEY pk = nullptr;
+        bool hasProto = RegOpenKeyExW(HKEY_CLASSES_ROOT, L"windowsdefender", 0, KEY_READ, &pk)
+                            == ERROR_SUCCESS;
+        if (pk) RegCloseKey(pk);
+        HINSTANCE r = nullptr;
+        if (hasProto)
+            r = ShellExecuteW(h, L"open", L"windowsdefender://", nullptr, nullptr, SW_SHOWNORMAL);
+        if (!hasProto || (INT_PTR)r <= 32) {
+            g_shellErr = L"无法打开 Windows 安全中心，请手动打开「Windows 安全中心 → 应用和浏览器控制」";
+            SyncSettingsView();
+        } else {
+            g_shellErr.clear();
+            SyncSettingsView();
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return;
+    }
+    if (act == 1) {
+        int nav = TsShell::Nav();
+        if (nav == 1) LoadAppsData();
+        else if (nav == 0) LoadData();
+        else {
+            g_checksRan = false;
+            LoadSettingsPage();
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return;
+    }
+    if (act == 2) {
+        std::wstring err;
+        bool wantPause = !(g_set.ok && g_set.paused);
+        if (PostSetting(L"/api/settings/pause",
+                        wantPause ? "{\"paused\":true}" : "{\"paused\":false}", err)) {
+            g_shellErr.clear();
+        } else {
+            g_shellErr = FriendlyShellErr(err);
+        }
+        if (TsShell::Active() && TsShell::Nav() >= 2) {
+            SyncSettingsView();
+            InvalidateShellAreas(h, true);
+        } else {
+            RefreshShellPage();
+            InvalidateShellAreas(h, true);
+        }
+        return;
+    }
+    if (act == 3) {
+        RefreshShellPage();
+        InvalidateShellAreas(h, true);
+        return;
+    }
+    if (act == 4) {
+        g_appsPage.range = TsShell::AppRange();
+        if (g_appsPage.range < 0 || g_appsPage.range > 2) g_appsPage.range = 0;
+        LoadAppsData();
+        InvalidateShellAreas(h, true);
+        return;
+    }
+    if (act == 5) {
+        g_appsPage.selectedFull = TsShell::ClickedApp();
+        LoadSelectedApp();
+        InvalidateShellAreas(h, true);
+        return;
+    }
+
+    std::wstring err;
+    bool ok = true;
+    switch (act) {
+    case 10:
+        ok = PostSetting(L"/api/settings/pause",
+                         g_set.paused ? "{\"paused\":false}" : "{\"paused\":true}", err);
+        ShellSetAction(ok, err);
+        break;
+    case 11:
+        ok = PostSetting(L"/api/settings/autostart",
+                         g_set.autostart ? "{\"enabled\":false}" : "{\"enabled\":true}", err);
+        ShellSetAction(ok, err);
+        break;
+    case 12: {
+        static const char* kNA[3] = { "auto", "notify", "off" };
+        int idx = TsShell::ActionIndex();
+        if (idx < 0 || idx > 2) idx = 1;
+        std::string j = std::string("{\"mode\":\"") + kNA[idx] + "\"}";
+        ok = PostSetting(L"/api/settings/newapp", j, err);
+        ShellSetAction(ok, err);
+        break;
+    }
+    case 13: {
+        std::wstring name = TsShell::ActionText();
+        bool valid = !name.empty() && name.size() <= 31 &&
+                     name.find(L'.') != std::wstring::npos;
+        for (wchar_t c : name) {
+            bool okc = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+                       c == L'.' || c == L'_' || c == L'-';
+            if (!okc) valid = false;
+        }
+        if (!valid) {
+            ShellSetAction(false, L"进程名不合法", 1);
+            break;
+        }
+        std::string nm(name.begin(), name.end());
+        std::string j = "{\"add\":\"" + nm + "\"}";
+        ok = PostSetting(L"/api/settings/whitelist", j, err);
+        ShellSetAction(ok, err, 1);
+        break;
+    }
+    case 14: {
+        int idx = TsShell::ActionIndex();
+        if (idx >= 0 && idx < (int)g_set.wl.size()) {
+            std::string nm(g_set.wl[(size_t)idx].begin(), g_set.wl[(size_t)idx].end());
+            std::string j = "{\"remove\":\"" + nm + "\"}";
+            ok = PostSetting(L"/api/settings/whitelist", j, err);
+            ShellSetAction(ok, err);
+        }
+        break;
+    }
+    case 15: {
+        int days = TsShell::ActionIndex();
+        char j[48];
+        sprintf_s(j, "{\"days\":%d}", days);
+        ok = PostSetting(L"/api/settings/retention", j, err);
+        ShellSetAction(ok, err);
+        break;
+    }
+    case 16: {
+        std::wstring t = TsShell::ActionText();
+        int days = _wtoi(t.c_str());
+        if (t.empty() || days < 30 || days > 3650) {
+            ShellSetAction(false, L"保留天数需在 30 到 3650 之间", 2);
+            break;
+        }
+        char j[48];
+        sprintf_s(j, "{\"days\":%d}", days);
+        ok = PostSetting(L"/api/settings/retention", j, err);
+        ShellSetAction(ok, err, 2);
+        break;
+    }
+    case 17:
+        StartCheck(true);
+        SyncSettingsView();
+        break;
+    case 18:
+        StartDownload();
+        SyncSettingsView();
+        break;
+    case 19: {
+        std::wstring p = TsShell::ActionText();
+        if (!ValidProxyText(p)) {
+            ShellSetAction(false, L"代理格式应为 host:port", 3);
+            break;
+        }
+        std::string ps(p.begin(), p.end());
+        std::string j = "{\"proxy\":\"" + ps + "\"}";
+        ok = PostSetting(L"/api/settings/proxy", j, err);
+        ShellSetAction(ok, err, 3);
+        break;
+    }
+    case 20: {
+        std::wstring rerr;
+        if (PostResetData(rerr)) {
+            g_shellErr.clear();
+            g_appsPage.loaded = false;
+            g_appsPage.selectedFull.clear();
+            g_appsPage.detailOk = false;
+            LoadData();
+            LoadSettingsPage();
+        } else {
+            g_shellErr = FriendlyShellErr(rerr);
+            SyncSettingsView();
+        }
+        break;
+    }
+    case 21:
+        RunSelfcheck();
+        SyncSettingsView();
+        break;
+    case 22:
+        UpdSetAutoCheck(!UpdAutoCheckEnabled());
+        g_shellErr.clear();
+        SyncSettingsView();
+        break;
+    case 23:
+        UpdOpenPage();
+        return;
+    case 24: {
+        int idx = TsShell::ActionIndex();
+        if (idx < 0 || idx >= TsMirrorCount()) break;
+        std::wstring id = TsMirrorAt(idx).id;
+        std::string ms(id.begin(), id.end());
+        std::string j = "{\"mirror\":\"" + ms + "\"}";
+        ok = PostSetting(L"/api/settings/mirror", j, err);
+        ShellSetAction(ok, err);
+        break;
+    }
+    default:
+        return;
+    }
+    InvalidateRect(h, nullptr, FALSE);
+}
+
+static void ShellPasteFromClipboard(HWND h) {
+    if (!TsShell::Active() || !TsShell::InputFocused()) return;
+    if (!OpenClipboard(h)) return;
+    HANDLE hd = GetClipboardData(CF_UNICODETEXT);
+    if (hd) {
+        const wchar_t* p = (const wchar_t*)GlobalLock(hd);
+        if (p) {
+            std::wstring txt(p);
+            GlobalUnlock(hd);
+            if (TsShell::InputPaste(txt)) InvalidateShellAreas(h, false);
+        }
+    }
+    CloseClipboard();
+}
+
+static void PositionImeForInput(HWND h) {
+    if (!TsShell::Active() || !TsShell::InputFocused()) return;
+    float x = 0, y = 0, hh = 0;
+    if (!TsShell::InputFocusRect(x, y, hh)) return;
+    static HMODULE imm = nullptr;
+    static HIMC (WINAPI *pGet)(HWND) = nullptr;
+    static BOOL (WINAPI *pSet)(HIMC, LPCOMPOSITIONFORM) = nullptr;
+    static BOOL (WINAPI *pRel)(HWND, HIMC) = nullptr;
+    if (!imm) {
+        imm = LoadLibraryW(L"imm32.dll");
+        if (imm) {
+            pGet = (HIMC (WINAPI *)(HWND))(void*)GetProcAddress(imm, "ImmGetContext");
+            pSet = (BOOL (WINAPI *)(HIMC, LPCOMPOSITIONFORM))(void*)GetProcAddress(imm, "ImmSetCompositionWindow");
+            pRel = (BOOL (WINAPI *)(HWND, HIMC))(void*)GetProcAddress(imm, "ImmReleaseContext");
+        }
+    }
+    if (!pGet || !pSet || !pRel) return;
+    HIMC hc = pGet(h);
+    if (!hc) return;
+    float sc = TsD2D::Scale();
+    if (sc <= 0.f) sc = 1.f;
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = (LONG)(x * sc);
+    cf.ptCurrentPos.y = (LONG)((y + hh) * sc);
+    pSet(hc, &cf);
+    pRel(h, hc);
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -2794,21 +3766,53 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_updHwnd = h;
         if (g_viewTest >= 0 && g_viewTest <= 3) g_view = g_viewTest;
         ApplyDpi(h);
+        // v0.6：优先初始化 D2D 底座；失败自动回退 GDI+（骨架仅在 D2D 下生效）
+        if (g_useD2D) {
+            UINT d2dpi = g_dpiTest >= 96 ? g_dpiTest : 0;
+            g_useD2D = TsShell::Init(h, d2dpi, g_forceDcrt);
+            TsUpdateLog("ui backend=%s (%s)",
+                        g_useD2D ? "d2d" : "gdi (d2d init failed)",
+                        TsD2D::Diag());
+        } else {
+            TsUpdateLog("ui backend=gdi (forced)");
+        }
         {
             RECT cr; GetClientRect(h, &cr);
             TsUpdateLog("ui start: dpi=%u scale=%.2f log=%.0fx%.0f client=%ldx%ld",
                         g_dpi, (double)g_scale, (double)g_logW, (double)g_logH,
                         (long)cr.right, (long)cr.bottom);
         }
-        // 首次 1.2s 拉数据（开窗不阻塞），之后回到 10s 自动刷新
+        // 第 6 轮：首次启动检测 + 权限/SAC 快照。只读本地文件/注册表，
+        // 不发网络请求，不阻塞下面的定时器、管道与 loader/server。
+        RefreshRuntimeFlags(true);
+        if (g_useD2D && TsShell::Active()) {
+            SyncSettingsView();
+            InitOnboarding();
+        }
+        // 首次 1.2s 拉数据（开窗不阻塞），之后正常 10s 兜底轮询；
+        // 管道实时通知到达时走 300ms 节流定时器（WM_TIMER 4）立即刷新概览
         SetTimer(h, 1, 1200, nullptr);
         // 启动 6s 后检查一次更新（24h 内不重复），不阻塞开窗
         SetTimer(h, 2, 6000, nullptr);
+        // 2.5s 后回写一次 D2D 首帧诊断（frame1 hr 追加在 Diag() 尾部）
+        if (g_useD2D) {
+            SetTimer(h, 3, 2500, nullptr);
+            TsLive::Start(h);            // 命名管道客户端线程；失败自动回退轮询
+        }
         return 0;
+
+    case WM_SIZE:
+        // D2D 的 HwndRenderTarget 需要在尺寸变化时同步 Resize；
+        // GDI+ 路径保持原行为（CS_HREDRAW|CS_VREDRAW 触发整窗重绘）。
+        if (TsShell::Active())
+            TsShell::Resize((UINT)(LOWORD(lp)), (UINT)(HIWORD(lp)));
+        break;
 
     case WM_DPICHANGED: {
         RECT* sug = (RECT*)lp;
         ApplyDpi(h);
+        if (TsShell::Active())
+            TsShell::DpiChanged(h);           // SetDpi 对齐新缩放，缓存全是 DIP 无需清
         // 系统的建议矩形保持"物理尺寸不变"，在高缩放上会把窗口挤成巴掌大
         // （300% 时 980×660 物理 = 327×220 逻辑）。这里只借它确定落点，
         // 尺寸一律按逻辑尺寸重建。
@@ -2846,18 +3850,44 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(h, &ps);
-        Paint(h, hdc);
+        if (TsShell::Active()) {
+            // D2D 底座：本地 HwndRenderTarget 直绘 / 远程会话 DCRT+GDI 呈现
+            RECT rc;
+            GetClientRect(h, &rc);
+            TsShell::Frame(h, hdc, rc.right, rc.bottom);
+        } else {
+            Paint(h, hdc);                    // GDI+ 回退路径（v0.5.15 原样）
+        }
         EndPaint(h, &ps);
         return 0;
     }
 
     case WM_TIMER:
-        if (wp == 1) {
-            LoadData();
-            InvalidateRect(h, nullptr, FALSE);
+        if (wp == 3) {
+            KillTimer(h, 3);
+            TsUpdateLog("d2d diag:%s", TsD2D::Diag());
+        } else if (wp == 4) {
+            // 管道通知的节流刷新（周期调用；持续打字时也按最多 200ms 一次更新）
+            KillTimer(h, 4);
+            g_shellLiveArmed = false;
+            RefreshShellPage();
+            InvalidateShellAreas(h, true);
+            static int liveDiag = 0;
+            if (liveDiag < 3) {
+                ++liveDiag;
+                TsUpdateLog("ui live refresh #%d (pipe=%d)", liveDiag,
+                            TsLive::Connected() ? 1 : 0);
+            }
+        } else if (wp == 1) {
+            RefreshShellPage();
+            if (TsShell::Active()) InvalidateShellAreas(h, true);
+            else InvalidateRect(h, nullptr, FALSE);
             // 服务端没起来时 2s 后重试（更新重启后 server 可能比 UI 慢半拍），
-            // 正常后回到 10s 节奏
-            SetTimer(h, 1, g_data.serverUp ? 10000 : 2000, nullptr);
+            // 正常且管道在线回到 10s 兜底；管道不可用（旧服务/权限/启动顺序）
+            // 时保持 2s HTTP 轮询回退（不新增端口）
+            bool fast = !g_data.serverUp;
+            if (g_useD2D && !fast && !TsLive::Connected()) fast = true;
+            SetTimer(h, 1, fast ? 2000 : 10000, nullptr);
         } else if (wp == 2) {
             KillTimer(h, 2);
             // 自动检查要读代理设置；服务端刚起来时可能还没就绪，最多重试 3 次
@@ -2870,10 +3900,37 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    // ---------- 第 3 轮：命名管道实时通知（仅后台线程 PostMessage 到这里） ----------
+    case WM_APP_LIVE:
+        if (TsShell::Active()) {
+            if (wp) {
+                TsUpdateLog("ui live: pipe connected");
+                RefreshShellPage();
+                SetTimer(h, 1, 10000, nullptr);
+            } else {
+                TsUpdateLog("ui live: pipe disconnected -> 2s HTTP polling fallback");
+                SetTimer(h, 1, 2000, nullptr);
+            }
+            InvalidateShellAreas(h, true);
+        }
+        return 0;
+
+    case WM_APP_STATS:
+        if (TsShell::Active() && !g_shellLiveArmed) {
+            g_shellLiveArmed = true;
+            SetTimer(h, 4, 200, nullptr);
+        }
+        return 0;
+
     // 工作线程只投递"状态变了"，绘制仍在本线程
     case WM_APP_UPDATE:
         if (UpdPhaseNow() == UP_READY) UpdLaunch();
-        InvalidateRect(h, nullptr, FALSE);
+        if (TsShell::Active() && TsShell::Nav() >= 2) {
+            SyncSettingsView();
+            InvalidateShellAreas(h, true);
+        } else {
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
 
     case WM_APP_UPDATE_POPUP:
@@ -2882,6 +3939,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     // 系统主题/颜色变化：重读 AppsUseLightTheme，变了就立即重绘（不重启进程）
     case WM_SETTINGCHANGE:
+        if (TsShell::Active()) {
+            TsShell::ThemeChanged();          // token 重读 + 清画刷缓存
+            InvalidateRect(h, nullptr, FALSE);
+        }
         if (ApplyTheme(h)) InvalidateRect(h, nullptr, FALSE);
         return 0;
 
@@ -2891,6 +3952,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_trackLeave) {
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
             if (TrackMouseEvent(&tme)) g_trackLeave = true;
+        }
+        // 反算悬停天：仅 GDI+ 旧趋势图路径使用；D2D 概览的柱形悬停单独处理
+        if (TsShell::Active()) {
+            if (TsShell::MouseMove(x, y)) InvalidateShellAreas(h, false);
+            return 0;
         }
         // 反算悬停天：只认当前趋势图的绘图区；出了绘图区立刻清掉。
         // 只在天索引变化时失效重绘——柱内/点间微动不触发任何绘制。
@@ -2924,6 +3990,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSELEAVE:
         g_trackLeave = false;
+        if (TsShell::Active()) {
+            TsShell::MouseLeave();
+            InvalidateShellAreas(h, false);
+            return 0;
+        }
         if (g_hoverDay != -1) { g_hoverDay = -1; InvalidateRect(h, nullptr, FALSE); }
         return 0;
 
@@ -2960,6 +4031,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         float x = (float)(short)LOWORD(lp) / g_scale;
         float y = (float)(short)HIWORD(lp) / g_scale;
+        if (TsShell::Active()) {
+            int act = TsShell::Click(x, y);
+            if (act) HandleShellAction(h, act);
+            if (TsShell::InputFocused()) PositionImeForInput(h);
+            return 0;
+        }
         int id = HitTest(x, y);
         if (!id) {
             if (g_view == 1 || g_view == 3) {
@@ -2975,7 +4052,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_KEYDOWN:
-        if (wp == VK_F5) { LoadData(); InvalidateRect(h, nullptr, FALSE); }
+        if (TsShell::Active()) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && (wp == 'V' || wp == 'v') && TsShell::InputFocused()) {
+                ShellPasteFromClipboard(h);
+                return 0;
+            }
+            int act = TsShell::KeyEx(wp, ctrl);
+            if (act < 0) return 0;
+            if (act > 0) {
+                HandleShellAction(h, act);
+                if (TsShell::InputFocused()) PositionImeForInput(h);
+                return 0;
+            }
+            if (wp == VK_F5) {
+                RefreshShellPage();
+                InvalidateShellAreas(h, true);
+            }
+            return 0;
+        }
+        if (wp == VK_F5) {
+            if (ShellOnAppsPage()) LoadAppsData();
+            else LoadData();
+            InvalidateRect(h, nullptr, FALSE);
+        }
         else if (wp == VK_RETURN && (g_view == 1 || g_view == 3) && g_proxyFocus) {
             DoAction(65);
             InvalidateRect(h, nullptr, FALSE);
@@ -3005,6 +4105,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CHAR:
+        if (TsShell::Active()) {
+            if (TsShell::InputChar((wchar_t)wp)) InvalidateShellAreas(h, false);
+            return 0;
+        }
         if ((g_view == 1 || g_view == 3) && g_proxyFocus) {
             if (wp == 8) {
                 if (!g_proxyEdit.empty()) g_proxyEdit.pop_back();
@@ -3037,12 +4141,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_PRINTCLIENT: {
-        // 供测试/诊断把完整界面画到内存 DC（窗口可以大于屏幕）
-        Paint(h, (HDC)wp);
+        // 供测试/诊断把完整界面画到内存 DC（窗口可以大于屏幕）。
+        // 仅 GDI+ 回退路径支持；D2D 直绘不走 GDI DC，D2D 生效时直接忽略。
+        if (!TsShell::Active())
+            Paint(h, (HDC)wp);
         return 0;
     }
 
     case WM_MOUSEWHEEL: {
+        if (TsShell::Active()) {
+            if (TsShell::Wheel(GET_WHEEL_DELTA_WPARAM(wp)))
+                InvalidateShellAreas(h, false);
+            return 0;
+        }
         int d = GET_WHEEL_DELTA_WPARAM(wp);
         float step = -(float)d / (float)WHEEL_DELTA * 90.f;
         if (g_view == 1 && g_setMaxScroll > 0.f) {
@@ -3059,6 +4170,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_PASTE:
+        if (TsShell::Active()) {
+            ShellPasteFromClipboard(h);
+            return 0;
+        }
+        break;
+
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_COMPOSITION:
+        // 输入框聚焦时把候选/组合窗口定位到输入框下方；输入法提交字符经
+        // TranslateMessage 转成 WM_CHAR 进入 TsShell::InputChar
+        if (TsShell::Active()) PositionImeForInput(h);
+        break;
+
     case WM_CLOSE:
         SaveWinPos(h);            // 关窗前最后存一次（点 × 关闭不经过 EXITSIZEMOVE）
         DestroyWindow(h);
@@ -3068,6 +4193,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SaveWinPos(h);
         KillTimer(h, 1);
         KillTimer(h, 2);
+        KillTimer(h, 3);
+        KillTimer(h, 4);
+        TsLive::Stop();
+        TsShell::Shutdown();
         g_updHwnd = nullptr;
         PostQuitMessage(0);
         return 0;
@@ -3079,17 +4208,30 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);   // PortAlive 用裸 socket
 
-    // 测试钩子：强制 DPI（如 --dpi 144），只在显式传参时生效
+    // COM（STA）：DWrite/D2D 的宿主要求；GDI+ 不受影响。
+    // 与消息循环同线程初始化/释放。
+    HRESULT cohr = CoInitializeEx(nullptr,
+                                  COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    // 测试钩子：强制 DPI（如 --dpi 144），只在显式传参时生效；--gdi 强制回退
     {
         wchar_t eb[32] = {0};
         DWORD n = GetEnvironmentVariableW(L"TYPESTAT_UI_DPI", eb, 32);
         if (n > 0 && n < 32) g_dpiTest = (UINT)_wtoi(eb);
+        n = GetEnvironmentVariableW(L"TYPESTAT_UI_GDI", eb, 32);
+        if (n > 0 && n < 32 && eb[0] == L'1') g_useD2D = false;
+        n = GetEnvironmentVariableW(L"TYPESTAT_UI_DCRT", eb, 32);
+        if (n > 0 && n < 32 && eb[0] == L'1') g_forceDcrt = true;
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (argv) {
             for (int i = 1; i + 1 < argc; ++i) {
                 if (!_wcsicmp(argv[i], L"--dpi")) g_dpiTest = (UINT)_wtoi(argv[i + 1]);
                 if (!_wcsicmp(argv[i], L"--view")) g_viewTest = _wtoi(argv[i + 1]);
+            }
+            for (int i = 1; i < argc; ++i) {
+                if (!_wcsicmp(argv[i], L"--gdi")) g_useD2D = false;
+                if (!_wcsicmp(argv[i], L"--dcrt")) g_forceDcrt = true;
             }
             LocalFree(argv);
         }
@@ -3225,5 +4367,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     GdiplusShutdown(gdip);
     if (mtx) CloseHandle(mtx);
     WSACleanup();
+    if (SUCCEEDED(cohr)) CoUninitialize();
     return 0;
 }

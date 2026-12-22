@@ -21,6 +21,8 @@
 #include <string.h>
 #include "common.h"
 
+#define TS_CORE_VER "0.6.0"
+
 // ---------- mingw 缺失的 GUID 实体（值取自 Windows SDK msctf.idl） ----------
 static const GUID kPropComposing   = {0xE12AC060,0xAF15,0x11D2,{0xAF,0xC5,0x00,0x10,0x5A,0x27,0x99,0xB5}};
 static const GUID kCompKbdDisabled = {0x71A5B253,0x1951,0x466B,{0x9F,0xBC,0x9C,0x88,0x08,0xFA,0x84,0xF2}};
@@ -782,7 +784,7 @@ static void CALLBACK AttachTimer(HWND, UINT, UINT_PTR id, DWORD) {
 static void InitOnUIThread(ThreadState* ts) {
     if (!ts) return;
     ts->state = 1;
-    Dbg("init on tid=%lu", (unsigned long)GetCurrentThreadId());
+    Dbg("core %s init on tid=%lu", TS_CORE_VER, (unsigned long)GetCurrentThreadId());
 
     // 测试开关：TYPESTAT_NO_TSF=1 时整条 TSF 链路都不建，只验证消息通道。
     // 用来复现「经典 Win32 控件/CUAS 不建 document manager」现场——真机日志里

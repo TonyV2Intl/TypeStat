@@ -32,7 +32,7 @@ $ZIG c++ "${CXXFLAGS[@]}" -shared -o "$OUT/TypeStatCore.dll" TypeStatCore.cpp \
 
 echo "[3/7] TypeStatLoader.exe"
 $ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatLoader.exe" TypeStatLoader.cpp "$OBJ/app.res" \
-  -lole32 -lshell32 -luser32 -ladvapi32 -lkernel32
+  -lole32 -lshell32 -luser32 -ladvapi32 -lwinhttp -lkernel32
 
 echo "[4/7] TypeStatServer.exe"
 $ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatServer.exe" TypeStatServer.cpp "$OBJ/sqlite3.o" "$OBJ/app.res" \
@@ -42,8 +42,11 @@ echo "[5/7] TypeStatUpdater.exe"
 $ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUpdater.exe" TypeStatUpdater.cpp "$OBJ/miniz.o" "$OBJ/app.res" \
   -lshell32 -luser32 -ladvapi32 -lkernel32
 
-echo "[6/7] TypeStatUI.exe"
-$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUI.exe" TypeStatUI.cpp "$OBJ/app.res" \
-  -lgdiplus -lgdi32 -lwinhttp -lws2_32 -ladvapi32 -luser32 -lkernel32 -lole32
+echo "[6/7] TypeStatUI.exe（v0.6：D2D/DWrite 底座 + GDI+ 回退）"
+$ZIG c++ "${CXXFLAGS[@]}" -Wl,--subsystem,windows -o "$OUT/TypeStatUI.exe" \
+  TypeStatUI.cpp ui/ThemeToken.cpp ui/D2DBase.cpp ui/Widgets.cpp ui/ShellView.cpp ui/LivePipe.cpp \
+  "$OBJ/app.res" \
+  -lgdiplus -lgdi32 -lwinhttp -lws2_32 -ladvapi32 -luser32 -lkernel32 -lole32 \
+  -ld2d1 -ldwrite -luuid
 
 ls -l "$OUT"
